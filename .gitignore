@@ -1,0 +1,16 @@
+# Never commit data, notebook outputs or deployment-specific details.
+# Local-only working notes (spec, assumptions register, open questions)
+private/
+# Real scope config (table name, snapshot, row count); only the example is committed
+config/*.local.json
+# Outputs: bundles are aggregates but still enterprise data
+*.csv
+*bundle*
+*.parquet
+*.xlsx
+outputs/
+results/
+data/
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store

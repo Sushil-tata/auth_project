@@ -1,0 +1,21 @@
+# Parameters for Solutions A/B/C (brief §7). Every value is REQUIRED and has no default.
+# `null` means "not yet decided". The Phase 2 loader raises on any null it needs.
+# Nothing here is policy until the issuer's Risk team signs it off.
+param_version: research-0.1
+event_ts_col: null            # chosen after Phase 1 D1 review
+clock_validated: false        # true only after D1 shows the clock preserves intraday order (brief §6.2)
+W_GAP:  {CP: null, CNP_ECOM: null, CNP_MOTO: null, MIT: null}    # seconds
+W_SPAN: {CP: null, CNP_ECOM: null, CNP_MOTO: null, MIT: null}    # seconds
+N_MAX:  {CP: null, CNP_ECOM: null, CNP_MOTO: null, MIT: null}
+W_OUTER: null                 # seconds, hard cap for L1 links
+MIT_CYCLE_MIN_GAP: null       # seconds
+H_RECOVERY: null              # seconds
+NO_LINK_MCC: null             # list; to confirm with Risk (transit, tolls, parking, ...)
+NSF_CODES: null               # list; "51" plus issuer-internal reject codes, from the D2 crosswalk
+SKEW_LIMIT: null              # max rows per match key in the state machine
+
+# Illustrative research grids for sensitivity testing only (brief §7), NOT issuer policy.
+research_grid_illustrative:
+  W_SPAN_CP_minutes: [5, 15, 30, 60]
+  W_SPAN_CNP_hours: [1, 6, 24, 72]
+  W_SPAN_MIT_days: [1, 3, 7]

@@ -1,0 +1,66 @@
+# auth_retry: authorization retry consolidation
+
+Card authorization logs contain many rows that look like duplicates but are not the same thing. This project
+separates them and consolidates repeated declines that belong to one purchase, so approval and
+insufficient-funds metrics count purchases, not attempts.
+
+## Method
+
+Four kinds of repetition are handled differently:
+
+1. **Ingestion copies**: the same message stored twice. Detected on card + STAN + RRN + acquirer + amount +
+   response + time, and removed.
+2. **Lifecycle messages**: reversals, cancellations and advices that share a reference with the original. They
+   are not new attempts and are never counted as retries.
+3. **Retries**: a new attempt with the same card, canonical merchant, exact amount, currency and channel class
+   after a decline. Consecutive retries form one **decline episode**.
+4. **Changed retries**: a different amount, card or merchant descriptor for the same purchase. Linked into a
+   **purchase journey** through looser, tiered links (L0 to L4).
+
+Three solutions are compared: **A** strict exact-key grouping, **B** hierarchical rules with a state machine
+(the reference), and **C** B plus a Fellegi–Sunter match score for the L3 tier only.
+
+**Windows are measured, not assumed.** For each channel class (CP, CNP e-commerce, CNP mail/phone, merchant
+initiated) the notebook compares how often the same key repeats after a *decline* with how often it repeats after
+an *approval*. The difference (excess repeats) isolates retries from ordinary repeat purchases. The proposed span
+is where 95% or 99% of the cumulative excess has arrived.
+
+**Diagnose before building.** Phase 1 decides, from the data, which timestamp orders events correctly, how status
+and response codes map to approved / declined / not-a-decision, how the channel is identified, and which merchant
+field to match on. Matching logic is only written after those are approved.
+
+**Metric:** episode-adjusted approval rate, EAAR = approved / (approved + decline episodes), alongside the gross
+approval rate and NSF metrics.
+
+## Guarantees
+
+- Read-only: the notebook runs only `SELECT`s. It creates no tables and writes no files.
+- Aggregates only: `emit()` refuses any result carrying card or account columns.
+- No silent drops: every source row ends with a result or an explicit `exclusion_reason`.
+- No defaults for business values: every window, cap and threshold is a named parameter
+  (`params/research-0.1.yaml`), and a missing one raises an error.
+
+## Status
+
+| Phase | State |
+|---|---|
+| 1 Diagnostics | Notebook written; not yet run |
+| 2 Build A/B/C | Not started: needs the approved clock, outcome mapping, channel map and merchant key |
+| 3 Compare | Not started |
+
+## How to run Phase 1
+
+1. Copy `config/scope.example.json` and fill in the table, scope filter, expected row count and attribution
+   month. Save it in your Databricks workspace, not in the repo (`config/*.local.json` is gitignored if you keep a
+   local copy). The notebook stops if any value is missing or still a placeholder.
+2. Import `notebooks/phase1_diagnostics.py` into Databricks (Databricks source format). Run the parameter cell
+   once to create the `SCOPE_CONFIG_PATH` widget, then enter the config's full workspace path (`/Workspace/...`)
+   in it. The notebook stops with "scope config not found" if the widget is empty or the file is missing.
+3. Run all. The notebook prints the round-1 BUNDLE; D7 then stops at its approval gate by design.
+4. Review the BUNDLE (aggregates only) before sharing it.
+
+## Files
+
+- `notebooks/phase1_diagnostics.py`: Phase 1 diagnostics D0–D7
+- `params/research-0.1.yaml`: parameter skeleton, all null until decided; research grids are illustrative
+- `config/scope.example.json`: template for the local scope config

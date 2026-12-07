@@ -1,0 +1,8 @@
+{
+  "_comment": "Copy to config/scope.local.json (gitignored) and replace every REPLACE_ME. The notebook stops if any value is missing or still a placeholder.",
+  "SOURCE_TABLE": "REPLACE_ME_catalog.schema.authorization_table",
+  "SCOPE_FILTER_SQL": "REPLACE_ME: snapshot filter AND to_date(<date column>) BETWEEN DATE'<month start - buffer>' AND DATE'<month end + buffer>'",
+  "EXPECTED_ROWS": "REPLACE_ME_integer",
+  "SCOPE_START": "REPLACE_ME_YYYY-MM-DD",
+  "SCOPE_END": "REPLACE_ME_YYYY-MM-DD"
+}
