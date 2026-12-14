@@ -27,7 +27,7 @@
 # =========================== 1. CONFIG AND RUN IDENTITY ===========================
 ENGINE_VERSION = "phase2-v1.0"
 
-import hashlib, json, os, sys
+import json, os, sys
 import pandas as pd
 from pyspark.sql import functions as F, Window as W, types as T
 
@@ -38,42 +38,40 @@ if not CONFIG_PATH or not os.path.isfile(CONFIG_PATH):
 with open(CONFIG_PATH) as _fh:
     CFG = json.load(_fh)
 
-REQUIRED = {
-    "SOURCE_TABLE": str, "SCOPE_FILTER_SQL": str, "EXPECTED_ROWS": int, "SCOPE_START": str, "SCOPE_END": str,
-    "SOLUTION": str, "EVENT_TS_COL": str, "CLOCK_VALIDATED": bool, "CLOCK_REALTIME_SQL": str,
-    "OUTCOME_CASE_SQL": str, "LIFECYCLE_CASE_SQL": str, "CHANNEL_CASE_SQL": str, "MERCHANT_KEY_SQL": str,
-    "HOLDOUT_SQL": str, "NSF_SQL": str, "NO_LINK_MCC": list, "NO_LINK_CHANNELS": list, "WINDOWS": dict,
-    "MIT_RESUBMISSION_INDICATOR": bool, "H_RECOVERY_S": int, "UNKNOWN_MAX_SHARE": float,
-    "OVERSIZED_KEY_ROWS": int, "HOLDOUTS_RESOLVED": bool, "WRITE_ENABLED": bool, "OUTPUT_SCHEMA": str,
-}
-_problems = []
-for k, typ in REQUIRED.items():
-    v = CFG.get(k)
-    if v is None or (typ is float and not isinstance(v, (int, float))) or (typ is not float and not isinstance(v, typ)) \
-            or (typ is int and isinstance(v, bool)):
-        _problems.append(f"{k} (expected {typ.__name__}, got {v!r})")
-    elif isinstance(v, str) and ("REPLACE_ME" in v or not v.strip()):
-        _problems.append(f"{k} (placeholder or empty)")
-if _problems:
-    raise ValueError("STOP: config missing or invalid (no defaults by design):\n  " + "\n  ".join(_problems))
-if CFG["SOLUTION"] not in ("A", "B"):
-    raise ValueError("STOP: SOLUTION must be 'A' or 'B'")
-MERCHANT_KEY_QUALITY_SQL = CFG.get("MERCHANT_KEY_QUALITY_SQL")   # optional: 'FULL' | 'DESCRIPTOR_ONLY'
-
-# Pure-Python state machine from the repo, shipped to workers by value
-sys.path.insert(0, os.path.abspath(os.path.join(os.getcwd(), "..")))
+# Pure-Python modules from the repo (state machine, config checks), shipped to workers by value
+_REPO_ROOT = os.path.abspath(os.path.join(os.getcwd(), ".."))
+sys.path.insert(0, _REPO_ROOT)
 import auth_retry.state_machine as SM
+import auth_retry.config as AC
 try:
     from pyspark import cloudpickle as _cp
     _cp.register_pickle_by_value(SM)
 except Exception as _e:
     print("register_pickle_by_value unavailable:", type(_e).__name__, "- workers must be able to import auth_retry")
+
+_problems = AC.validate_config(CFG)
+if _problems:
+    raise ValueError("STOP: config missing or invalid (no defaults by design):\n  " + "\n  ".join(_problems))
+MERCHANT_KEY_QUALITY_SQL = CFG.get("MERCHANT_KEY_QUALITY_SQL")   # optional: 'FULL' | 'DESCRIPTOR_ONLY'
+EXTRA_SENSITIVE_COLUMNS = CFG.get("SENSITIVE_COLUMNS", [])       # optional: more columns never written
 LIMITS = SM.make_limits(CFG["WINDOWS"])
 
+# Event time is interpreted explicitly in the configured zone (brief 15.10): calendar dates, the same-date
+# rules and month attribution all depend on it, so it is never left to the cluster default.
+spark.conf.set("spark.sql.session.timeZone", CFG["EVENT_TIMEZONE"])
+
+# run_id = hash(parameters + input snapshot + code version), no wall clock (brief 15.11)
+_code_files = [os.path.join(_REPO_ROOT, "auth_retry", f) for f in ("state_machine.py", "config.py")]
+CODE_HASH = AC.code_digest(open(p, "rb").read() for p in _code_files)
+try:
+    INPUT_VERSION = str(spark.sql(f"DESCRIBE HISTORY {CFG['SOURCE_TABLE']} LIMIT 1").first()["version"])
+except Exception as _e:   # not a Delta table, or no history access: the snapshot filter still identifies the input
+    INPUT_VERSION = None
+    print("source table version unavailable:", type(_e).__name__)
 _cfg_json = json.dumps(CFG, sort_keys=True, default=str)
-RUN_ID = hashlib.sha256((_cfg_json + "|" + ENGINE_VERSION).encode()).hexdigest()[:16]
-print(f"RUN_ID {RUN_ID} | engine {ENGINE_VERSION} | solution {CFG['SOLUTION']} | session tz "
-      f"{spark.conf.get('spark.sql.session.timeZone')}")
+RUN_ID = AC.make_run_id(CFG, ENGINE_VERSION, CODE_HASH, INPUT_VERSION)
+print(f"RUN_ID {RUN_ID} | engine {ENGINE_VERSION} | code {CODE_HASH[:12]} | input version {INPUT_VERSION} | "
+      f"solution {CFG['SOLUTION']} | session tz {spark.conf.get('spark.sql.session.timeZone')}")
 
 def _require(cond, msg):
     if not cond:
@@ -98,9 +96,15 @@ for c, t in raw.dtypes:
     else:
         _sel.append(F.col(c))
         if t.startswith("decimal"):
-            _sel.append(F.col(c).cast("decimal(38,7)").alias(c + "_dec"))
+            # Amounts are matched exactly (brief 15.9): cast to decimal(38,7) only when that cannot round or
+            # overflow; otherwise keep the source decimal type unchanged.
+            _sel.append((F.col(c).cast("decimal(38,7)") if AC.decimal_cast_is_lossless(t, 38, 7) else F.col(c))
+                        .alias(c + "_dec"))
         if t.startswith("timestamp") or t == "date":
             _sel.append(F.col(c).cast("timestamp").alias("ts_" + c))
+_amt_type = dict(raw.dtypes).get("SOURCE_CURRENCY_AMOUNT", "missing")
+_require(_amt_type.startswith("decimal"),
+         f"SOURCE_CURRENCY_AMOUNT is {_amt_type}: exact amount matching needs a decimal source; no conversion agreed")
 base = scoped.select(*_sel)
 for k, c in {"CREATED": "CREATED_DATETIME", "DTS": "DATE_TIME_STAMP", "LOCAL": "LOCAL_TRANSACTION_DATE_TIME"}.items():
     if c in raw.columns:
@@ -118,10 +122,17 @@ CHANNELS = {"CP", "CNP_ECOM", "CNP_MOTO", "MIT", "IPP", "UNKNOWN"}
 LIFECYCLES = {"OPEN", "REVERSED", "PARTIALLY_REVERSED", "UNKNOWN"}
 
 amt = F.col("SOURCE_CURRENCY_AMOUNT_dec")
+_rd_type = dict(raw.dtypes).get(CFG["REPORT_DATE_COL"], "missing")
+_require(_rd_type == "date" or _rd_type.startswith("timestamp"),
+         f"REPORT_DATE_COL {CFG['REPORT_DATE_COL']} is {_rd_type}: needs a date or timestamp column")
 g1 = (base
       .withColumn("attempt_id", F.sha2(F.col("ID").cast("string"), 256))
+      .withColumn("sort_id", F.expr("try_cast(ID AS decimal(38,0))"))
       .withColumn("event_ts", F.col("ts_" + CFG["EVENT_TS_COL"]))
       .withColumn("event_date", F.to_date("event_ts"))
+      # Reporting date (scope and month attribution) is the configured scope date, not the event clock:
+      # batch-stamped rows carry an event_ts on the following night.
+      .withColumn("report_date", F.to_date("ts_" + CFG["REPORT_DATE_COL"]))
       .withColumn("clock_realtime", F.coalesce(F.expr(CFG["CLOCK_REALTIME_SQL"]), F.lit(False)))
       .withColumn("decision_outcome", F.coalesce(F.expr(CFG["OUTCOME_CASE_SQL"]), F.lit("UNKNOWN")))
       .withColumn("lifecycle_state", F.coalesce(F.expr(CFG["LIFECYCLE_CASE_SQL"]), F.lit("UNKNOWN")))
@@ -141,6 +152,7 @@ g1 = g1.withColumn("exclusion_reason",
 g1 = g1.withColumn("link_block_reason",
     F.when(F.col("exclusion_reason").isNotNull(), F.lit(None))
      .when(~F.col("clock_realtime"), "clock_not_realtime")
+     .when(F.col("sort_id").isNull(), "no_numeric_id")
      .when(F.col("CARD_NUMBER").isNull(), "no_card")
      .when(F.col("merchant_key").isNull(), "no_merchant")
      .when(F.col("merchant_key_quality") != "FULL", "merchant_descriptor_only")
@@ -180,8 +192,7 @@ def _run_key(pdf):
     return pd.DataFrame(out, columns=SM.OUTPUT_FIELDS)
 
 linkable = g1.where(F.col("match_key").isNotNull()).select(
-    "match_key", "attempt_id", F.col("ID").cast("decimal(38,0)").alias("sort_id"), "event_ts", "event_date",
-    "decision_outcome", "channel_class")
+    "match_key", "attempt_id", "sort_id", "event_ts", "event_date", "decision_outcome", "channel_class")
 key_sizes = linkable.groupBy("match_key").agg(F.count("*").alias("key_rows"))
 episodes = linkable.groupBy("match_key").applyInPandas(_run_key, schema=_sm_schema)
 
@@ -224,8 +235,8 @@ attempts = (g1.join(episodes.drop("l3_tag"), "attempt_id", "left")
             .withColumn("duplicate_decline_flag", F.coalesce("duplicate_decline_flag", F.lit(False)))
             .withColumn("n_max_trip", F.coalesce("n_max_trip", F.lit(False)))
             .withColumn("link_tier", F.when(_elig, F.coalesce("link_tier", F.lit("L4"))))
-            .withColumn("in_scope", F.col("event_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
-                                                                 F.lit(CFG["SCOPE_END"]).cast("date")))
+            .withColumn("in_scope", F.col("report_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
+                                                                  F.lit(CFG["SCOPE_END"]).cast("date")))
             .withColumn("run_id", F.lit(RUN_ID)))
 
 episode_tbl = (attempts.where(F.col("decline_episode_id").isNotNull())
@@ -243,6 +254,7 @@ _data_end = attempts.agg(F.max("event_ts")).first()[0]
 journey_tbl = (attempts.where(F.col("journey_id").isNotNull())
     .groupBy("journey_id")
     .agg(F.min("event_ts").alias("journey_start_ts"), F.max("event_ts").alias("journey_end_ts"),
+         F.min_by("report_date", "event_ts").alias("journey_report_date"),
          F.count("*").alias("n_attempts"), F.sum("adjusted_decline_count").alias("n_episodes"),
          F.sum(_is_dec.cast("int")).alias("n_declines"), F.max("approval_count").alias("eventually_approved"),
          F.min_by("decision_outcome", "event_ts").alias("first_outcome"),
@@ -254,7 +266,7 @@ journey_tbl = (attempts.where(F.col("journey_id").isNotNull())
          F.first("channel_class").alias("channel_class"), F.first("TRANSACTION_TYPE").alias("transaction_type"),
          F.max(F.col("oversized_key").cast("int")).alias("oversized_key"))
     .withColumn("first_attempt_approved", (F.col("first_outcome") != "DECLINED").cast("int"))
-    .withColumn("report_month", F.date_trunc("month", "journey_start_ts"))
+    .withColumn("report_month", F.date_trunc("month", "journey_report_date"))
     .withColumn("horizon_observed", (F.lit(_data_end).cast("timestamp").cast("long")
                                      - F.col("journey_start_ts").cast("long")) >= CFG["H_RECOVERY_S"])
     .withColumn("run_id", F.lit(RUN_ID)))
@@ -262,13 +274,13 @@ journey_tbl = (attempts.where(F.col("journey_id").isNotNull())
 # COMMAND ----------
 
 # =========================== 7. KPIs AND RECONCILIATION ===========================
-a = attempts.where("in_scope AND exclusion_reason IS NULL").withColumn("month", F.date_trunc("month", "event_date"))
+a = attempts.where("in_scope AND exclusion_reason IS NULL").withColumn("month", F.date_trunc("month", "report_date"))
 _att = a.groupBy("month", "channel_class").agg(
     F.sum("approval_count").alias("A"), F.sum(_is_dec.cast("int")).alias("D_gross"),
     F.sum("adjusted_decline_count").alias("E"), F.sum(F.col("duplicate_decline_flag").cast("int")).alias("D_merged"),
     F.sum((_is_dec & F.col("is_nsf")).cast("int")).alias("D_nsf"))
-j = journey_tbl.where(F.to_date("journey_start_ts").between(F.lit(CFG["SCOPE_START"]).cast("date"),
-                                                            F.lit(CFG["SCOPE_END"]).cast("date")))
+j = journey_tbl.where(F.col("journey_report_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
+                                                          F.lit(CFG["SCOPE_END"]).cast("date")))
 _jr = j.groupBy(F.col("report_month").alias("month"), "channel_class").agg(
     F.count("*").alias("J"), F.sum("first_attempt_approved").alias("J_first_approved"),
     F.sum(F.col("horizon_observed").cast("int")).alias("J_obs"),
@@ -316,7 +328,8 @@ _info = attempts.agg(
     F.sum(F.col("exclusion_reason").startswith("holdout_").cast("int")).alias("held_out"),
     F.sum((F.col("link_block_reason") == "clock_not_realtime").cast("int")).alias("clock_not_realtime"),
     F.sum(F.col("oversized_key").cast("int")).alias("rows_in_oversized_keys"),
-    F.sum(F.col("n_max_trip").cast("int")).alias("n_max_trips")).first().asDict()
+    F.sum(F.col("n_max_trip").cast("int")).alias("n_max_trips"),
+    F.sum(F.col("report_date").isNull().cast("int")).alias("no_report_date_not_in_kpis")).first().asDict()
 for k, v in _info.items():
     check(f"info: {k}", True, "INFO", v)
 check("info: L3 possible follow-ons", True, "INFO", possible_follow_on.count())
@@ -344,10 +357,17 @@ def _write(df, name):
     else:
         df.write.format("delta").saveAsTable(full)
 
+# Raw card and account numbers never leave this notebook (written tables keep match_key / attempt_id only)
+attempts_out = attempts.select(*AC.output_columns(attempts.columns, EXTRA_SENSITIVE_COLUMNS))
+for _name, _df in [("attempts", attempts_out), ("episodes", episode_tbl), ("journeys", journey_tbl), ("kpi", kpi),
+                   ("reconciliation", reconciliation), ("possible_follow_on", possible_follow_on)]:
+    _leak = set(_df.columns) - set(AC.output_columns(_df.columns, EXTRA_SENSITIVE_COLUMNS))
+    _require(not _leak, f"output {_name} would carry sensitive columns {sorted(_leak)}")
+
 if CFG["WRITE_ENABLED"]:
     _write(dq, "auth_dq_log"); _write(run_log, "auth_run_log")
     _require(not _critical_fail, "critical checks failed: only the DQ log and run log were written")
-    for name, df in [("auth_g1_attempt", attempts), ("auth_link_edge", possible_follow_on.withColumn("run_id", F.lit(RUN_ID))),
+    for name, df in [("auth_g1_attempt", attempts_out),("auth_link_edge", possible_follow_on.withColumn("run_id", F.lit(RUN_ID))),
                      ("auth_decline_episode", episode_tbl), ("auth_g2_journey", journey_tbl),
                      ("auth_kpi_monthly", kpi), ("auth_reconciliation", reconciliation)]:
         _write(df, name)

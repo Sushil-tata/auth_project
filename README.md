@@ -67,7 +67,9 @@ Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also writ
 
 ## How to run Phase 2
 
-1. Fill every key in `config/phase2.example.json` in your private config, including `WINDOWS` from the D7 curves.
+1. Fill every key in `config/phase2.example.json` in your private config, including `WINDOWS` from the D7 curves,
+   `EVENT_TIMEZONE` (the engine sets the Spark session time zone from it) and `REPORT_DATE_COL` (scope date used
+   for scope and month attribution).
    There are no defaults; the notebook stops on any missing or placeholder value.
 2. Open `notebooks/phase2_engine.py` from the Git folder (it imports `auth_retry` from the repo root), set the
    `CONFIG_PATH` widget, run all.
@@ -76,7 +78,8 @@ Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also writ
 4. Status is CERTIFIED only when the clock is validated, holdouts resolved and all checks pass; otherwise
    DIAGNOSTIC. Tables are written only when `WRITE_ENABLED` is true (Delta, replaceWhere on `run_id`).
 
-Unit tests for the state machine: `python -m pytest tests`.
+Unit tests for the state machine and config checks: `python -m pytest tests`. Raw `CARD_NUMBER` and
+`ACCOUNT_NUMBER` are never written (plus any `SENSITIVE_COLUMNS` named in the config).
 
 ## Files
 
@@ -86,4 +89,6 @@ Unit tests for the state machine: `python -m pytest tests`.
 - `config/phase2.example.json`: template for round 2 and Phase 2 (placeholders only)
 - `notebooks/phase2_engine.py`: Phase 2 consolidation engine and KPIs
 - `auth_retry/state_machine.py`: per-key linking state machine (pure Python)
+- `auth_retry/config.py`: config validation, run identity, lossless-decimal and output-column guards
 - `tests/test_state_machine.py`: 22 scenario tests
+- `tests/test_review_fixes.py`: tests for the phase2-review fixes

@@ -20,8 +20,10 @@ Rules implemented (and asserted by tests/test_state_machine.py):
     Otherwise it is a new journey approved at first attempt.
   * Any approval closes the episode and the journey: an approval never links to a later attempt.
   * Day rule: CP and UNKNOWN never link across the local calendar date. Other channels link across dates
-    only when clock_validated is True. MIT links across dates only when a validated resubmission indicator
-    exists (mit_resubmission_indicator); otherwise such a pair becomes an L3 tag, not an L2 link.
+    only when clock_validated is True.
+  * MIT links at L2 only when a validated resubmission indicator exists (mit_resubmission_indicator), on the
+    same date or across dates (brief 15.7). Without it, a pair within the limits becomes an L3 tag, not a link.
+  * Attempts must arrive with event_ts and sort_id set; NULLs are refused (they would make the order arbitrary).
   * Solution "A" (strict floor): every channel uses the CP limits and the same-date rule.
 No defaults: every limit must be supplied.
 """
@@ -36,6 +38,14 @@ LINKABLE_CHANNELS = ("CP", "CNP_ECOM", "CNP_MOTO", "MIT", "UNKNOWN")
 SAME_DATE_CHANNELS = ("CP", "UNKNOWN")
 
 
+LIMIT_KEYS = ("W_GAP_S", "W_SPAN_S", "N_MAX")
+REQUIRED_LIMIT_CHANNELS = ("CP", "CNP_ECOM", "CNP_MOTO", "MIT")
+
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 @dataclass(frozen=True)
 class Limits:
     w_gap_s: float
@@ -45,17 +55,31 @@ class Limits:
     def __post_init__(self):
         for name in ("w_gap_s", "w_span_s", "n_max"):
             v = getattr(self, name)
-            if v is None or v <= 0:
+            if not _is_number(v) or v <= 0:
                 raise ValueError(f"Limits.{name} must be a positive number, got {v!r}")
+        if not isinstance(self.n_max, int):
+            raise ValueError(f"Limits.n_max must be a whole number, got {self.n_max!r}")
 
 
 def make_limits(cfg: Dict[str, Dict[str, float]]) -> Dict[str, Limits]:
-    """cfg = {"CP": {"W_GAP_S":..,"W_SPAN_S":..,"N_MAX":..}, ...}; UNKNOWN always uses CP limits."""
-    missing = [ch for ch in ("CP", "CNP_ECOM", "CNP_MOTO", "MIT") if ch not in cfg]
+    """cfg = {"CP": {"W_GAP_S":..,"W_SPAN_S":..,"N_MAX":..}, ...}; UNKNOWN always uses CP limits.
+
+    Keys starting with "_" are notes. Any other channel name must be a linkable channel (a typo such as
+    "CNP_ECOMM" would otherwise be ignored silently), and each channel block must have exactly LIMIT_KEYS.
+    """
+    channels = {ch: v for ch, v in cfg.items() if not ch.startswith("_")}
+    missing = [ch for ch in REQUIRED_LIMIT_CHANNELS if ch not in channels]
     if missing:
         raise ValueError(f"window limits missing for channels: {missing} (no defaults by design)")
-    out = {ch: Limits(v.get("W_GAP_S"), v.get("W_SPAN_S"), v.get("N_MAX"))
-           for ch, v in cfg.items() if not ch.startswith("_")}   # keys starting "_" are notes
+    unknown = sorted(ch for ch in channels if ch not in REQUIRED_LIMIT_CHANNELS)
+    if unknown:
+        raise ValueError(f"window limits given for unknown channels {unknown}; allowed: {list(REQUIRED_LIMIT_CHANNELS)}"
+                         " (UNKNOWN always uses the CP limits)")
+    for ch, v in channels.items():
+        if not isinstance(v, dict) or set(v) != set(LIMIT_KEYS):
+            got = sorted(v) if isinstance(v, dict) else v
+            raise ValueError(f"window limits for {ch} must have exactly the keys {list(LIMIT_KEYS)}, got {got}")
+    out = {ch: Limits(v["W_GAP_S"], v["W_SPAN_S"], v["N_MAX"]) for ch, v in channels.items()}
     out["UNKNOWN"] = out["CP"]
     return out
 
@@ -75,6 +99,11 @@ def link_key(rows: Iterable[dict], limits: Dict[str, Limits], *, solution: str,
              clock_validated: bool, mit_resubmission_indicator: bool) -> List[dict]:
     if solution not in ("A", "B"):
         raise ValueError(f"solution must be 'A' or 'B', got {solution!r}")
+    rows = list(rows)
+    bad = [r["attempt_id"] for r in rows if r["sort_id"] is None or r["event_ts"] is None]
+    if bad:   # a NULL in the sort key would crash on the first tie, or order rows arbitrarily
+        raise ValueError(f"{len(bad)} attempt(s) without event_ts or sort_id reached the state machine; "
+                         "they must be link-blocked upstream")
     rows = sorted(rows, key=lambda r: (r["event_ts"], r["sort_id"]))
     out: List[dict] = []
     ep_id: Optional[str] = None
@@ -108,9 +137,10 @@ def link_key(rows: Iterable[dict], limits: Dict[str, Limits], *, solution: str,
                 ok, reason = False, "CROSS_DATE_NOT_ALLOWED"
                 if solution == "B" and ch not in SAME_DATE_CHANNELS:  # CNP/MIT blocked only by the clock
                     l3_tag = "CROSS_DATE_CLOCK_UNVALIDATED"
-            elif cross_day and ch == "MIT" and not mit_resubmission_indicator:
-                ok, reason = False, "MIT_CROSS_DATE_NO_INDICATOR"
-                l3_tag = "MIT_CROSS_DATE_NO_INDICATOR"
+            elif ch == "MIT" and not mit_resubmission_indicator:
+                # Brief 15.7: no MIT L2 link at all without a validated resubmission indicator, same date included
+                reason = "MIT_CROSS_DATE_NO_INDICATOR" if cross_day else "MIT_SAME_DATE_NO_INDICATOR"
+                ok, l3_tag = False, reason
             else:
                 ok, reason = True, "WITHIN_LIMITS"
 

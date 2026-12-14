@@ -9,12 +9,11 @@
   "BUNDLE_PATH": "REPLACE_ME_/Workspace/Users/<you>/auth_retry_bundle_r2.txt",
   "EVENT_TS_KEY": "REPLACE_ME_clock column key used by Phase 1",
   "EVENT_TS_COL": "REPLACE_ME_clock column used by Phase 2",
+  "EVENT_TIMEZONE": "REPLACE_ME_IANA time zone the event clock is read in (Region/City)",
+  "REPORT_DATE_COL": "REPLACE_ME_scope-date column used for scope and month attribution",
   "CLOCK_VALIDATED": false,
   "CLOCK_REALTIME_SQL": "REPLACE_ME: boolean SQL, true when the row's clock is a real-time stamp (not batch-stamped)",
-  "HOLDOUT_SQL": {
-    "A": "REPLACE_ME: boolean SQL for holdout population A",
-    "B": "REPLACE_ME: boolean SQL for holdout population B"
-  },
+  "HOLDOUT_SQL": "REPLACE_ME: SQL returning the held-out population label or NULL, e.g. CASE WHEN <condition A> THEN 'A' WHEN <condition B> THEN 'B' END",
   "HOLDOUTS_RESOLVED": false,
   "OUTCOME_CASE_SQL": "REPLACE_ME: CASE ... THEN 'APPROVED' | 'DECLINED' | 'NOT_A_DECISION' ELSE 'UNKNOWN' END",
   "LIFECYCLE_CASE_SQL": "REPLACE_ME: CASE ... THEN 'REVERSED' ELSE 'OPEN' END",
@@ -35,25 +34,25 @@
   "REPLACEMENT_AMOUNT_COL": null,
   "SOLUTION": "B",
   "WINDOWS": {
-    "_note": "No defaults. Set from the D7 curves and approve before any certified run. Seconds; N_MAX counts declines.",
+    "_note": "No defaults. Set from the D7 curves and approve before any certified run. W_GAP_S and W_SPAN_S in seconds; N_MAX is a whole number and counts declines. UNKNOWN uses the CP limits.",
     "CP": {
-      "W_GAP": "REPLACE_ME",
-      "W_SPAN": "REPLACE_ME",
+      "W_GAP_S": "REPLACE_ME",
+      "W_SPAN_S": "REPLACE_ME",
       "N_MAX": "REPLACE_ME"
     },
     "CNP_ECOM": {
-      "W_GAP": "REPLACE_ME",
-      "W_SPAN": "REPLACE_ME",
+      "W_GAP_S": "REPLACE_ME",
+      "W_SPAN_S": "REPLACE_ME",
       "N_MAX": "REPLACE_ME"
     },
     "CNP_MOTO": {
-      "W_GAP": "REPLACE_ME",
-      "W_SPAN": "REPLACE_ME",
+      "W_GAP_S": "REPLACE_ME",
+      "W_SPAN_S": "REPLACE_ME",
       "N_MAX": "REPLACE_ME"
     },
     "MIT": {
-      "W_GAP": "REPLACE_ME",
-      "W_SPAN": "REPLACE_ME",
+      "W_GAP_S": "REPLACE_ME",
+      "W_SPAN_S": "REPLACE_ME",
       "N_MAX": "REPLACE_ME"
     }
   },
@@ -62,5 +61,7 @@
   "UNKNOWN_MAX_SHARE": "REPLACE_ME_fraction",
   "OVERSIZED_KEY_ROWS": "REPLACE_ME_integer",
   "WRITE_ENABLED": false,
-  "OUTPUT_SCHEMA": "REPLACE_ME_catalog.schema"
+  "OUTPUT_SCHEMA": "REPLACE_ME_catalog.schema",
+  "SENSITIVE_COLUMNS": [],
+  "_comment_SENSITIVE_COLUMNS": "Optional: extra columns never written. CARD_NUMBER and ACCOUNT_NUMBER are always excluded."
 }
