@@ -1,0 +1,66 @@
+{
+  "_comment": "Placeholder template only. Copy to your Databricks workspace (or config/*.local.json, gitignored) and replace every REPLACE_ME. Phase 1 round 2 and Phase 2 read the same file. Column names below follow the base-view conventions: <COL>_dec for decimals, ts_<COL> for timestamps, mid_DTS / mid_LOCAL midnight flags.",
+  "SOURCE_TABLE": "REPLACE_ME_catalog.schema.authorization_table",
+  "SCOPE_FILTER_SQL": "REPLACE_ME: snapshot filter AND scope-date filter",
+  "EXPECTED_ROWS": "REPLACE_ME_integer",
+  "SCOPE_START": "REPLACE_ME_YYYY-MM-DD",
+  "SCOPE_END": "REPLACE_ME_YYYY-MM-DD",
+  "ROUND": 2,
+  "BUNDLE_PATH": "REPLACE_ME_/Workspace/Users/<you>/auth_retry_bundle_r2.txt",
+  "EVENT_TS_KEY": "REPLACE_ME_clock column key used by Phase 1",
+  "EVENT_TS_COL": "REPLACE_ME_clock column used by Phase 2",
+  "CLOCK_VALIDATED": false,
+  "CLOCK_REALTIME_SQL": "REPLACE_ME: boolean SQL, true when the row's clock is a real-time stamp (not batch-stamped)",
+  "HOLDOUT_SQL": {
+    "A": "REPLACE_ME: boolean SQL for holdout population A",
+    "B": "REPLACE_ME: boolean SQL for holdout population B"
+  },
+  "HOLDOUTS_RESOLVED": false,
+  "OUTCOME_CASE_SQL": "REPLACE_ME: CASE ... THEN 'APPROVED' | 'DECLINED' | 'NOT_A_DECISION' ELSE 'UNKNOWN' END",
+  "LIFECYCLE_CASE_SQL": "REPLACE_ME: CASE ... THEN 'REVERSED' ELSE 'OPEN' END",
+  "CHANNEL_CASE_SQL": "REPLACE_ME: CASE ... THEN 'CP' | 'CNP_ECOM' | 'CNP_MOTO' | 'MIT' | 'IPP' ELSE 'UNKNOWN' END",
+  "MERCHANT_KEY_SQL": "REPLACE_ME: canonical merchant key expression; NULL when no usable merchant identity",
+  "MERCHANT_KEY_QUALITY_SQL": "REPLACE_ME (optional): 'FULL' | 'DESCRIPTOR_ONLY'",
+  "NSF_SQL": "REPLACE_ME: boolean SQL for insufficient-credit declines",
+  "NO_LINK_MCC": [
+    "REPLACE_ME_mcc"
+  ],
+  "NO_LINK_CHANNELS": [
+    "IPP"
+  ],
+  "LIFECYCLE_MSG_SQL": "REPLACE_ME: boolean SQL for lifecycle (reversal-type) rows",
+  "PARENT_CANDIDATE_SQL": "REPLACE_ME: boolean SQL for rows that can be a lifecycle parent",
+  "TID_CANDIDATE_COL": "REPLACE_ME_network transaction id column, or null",
+  "TID_VALID_REGEX": "REPLACE_ME_regex, or null",
+  "REPLACEMENT_AMOUNT_COL": null,
+  "SOLUTION": "B",
+  "WINDOWS": {
+    "_note": "No defaults. Set from the D7 curves and approve before any certified run. Seconds; N_MAX counts declines.",
+    "CP": {
+      "W_GAP": "REPLACE_ME",
+      "W_SPAN": "REPLACE_ME",
+      "N_MAX": "REPLACE_ME"
+    },
+    "CNP_ECOM": {
+      "W_GAP": "REPLACE_ME",
+      "W_SPAN": "REPLACE_ME",
+      "N_MAX": "REPLACE_ME"
+    },
+    "CNP_MOTO": {
+      "W_GAP": "REPLACE_ME",
+      "W_SPAN": "REPLACE_ME",
+      "N_MAX": "REPLACE_ME"
+    },
+    "MIT": {
+      "W_GAP": "REPLACE_ME",
+      "W_SPAN": "REPLACE_ME",
+      "N_MAX": "REPLACE_ME"
+    }
+  },
+  "MIT_RESUBMISSION_INDICATOR": false,
+  "H_RECOVERY_S": "REPLACE_ME_seconds",
+  "UNKNOWN_MAX_SHARE": "REPLACE_ME_fraction",
+  "OVERSIZED_KEY_ROWS": "REPLACE_ME_integer",
+  "WRITE_ENABLED": false,
+  "OUTPUT_SCHEMA": "REPLACE_ME_catalog.schema"
+}

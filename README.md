@@ -44,8 +44,8 @@ approval rate and NSF metrics.
 
 | Phase | State |
 |---|---|
-| 1 Diagnostics | Notebook written; not yet run |
-| 2 Build A/B/C | Not started: needs the approved clock, outcome mapping, channel map and merchant key |
+| 1 Diagnostics | Round 1 run; round 2 (R1–R6, lifecycle L3–L6, D7 curves) ready, config-driven |
+| 2 Engine | `phase2_engine.py` + `auth_retry/state_machine.py` written and unit-tested; results stay DIAGNOSTIC until windows, clock and holdouts are approved |
 | 3 Compare | Not started |
 
 ## How to run Phase 1
@@ -59,8 +59,31 @@ approval rate and NSF metrics.
 3. Run all. The notebook prints the round-1 BUNDLE; D7 then stops at its approval gate by design.
 4. Review the BUNDLE (aggregates only) before sharing it.
 
+## How to run Phase 1 round 2
+
+Set `"ROUND": 2` and fill the round-2 keys (see `config/phase2.example.json`) in the same private config.
+Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also written to that workspace file
+(use it when the notebook output is truncated).
+
+## How to run Phase 2
+
+1. Fill every key in `config/phase2.example.json` in your private config, including `WINDOWS` from the D7 curves.
+   There are no defaults; the notebook stops on any missing or placeholder value.
+2. Open `notebooks/phase2_engine.py` from the Git folder (it imports `auth_retry` from the repo root), set the
+   `CONFIG_PATH` widget, run all.
+3. Critical checks: rows preserved, IDs unique, declines = episodes + merged, no approval inside an episode,
+   at most one approval per journey, UNKNOWN share within limit. Any failure → BLOCKED, nothing written.
+4. Status is CERTIFIED only when the clock is validated, holdouts resolved and all checks pass; otherwise
+   DIAGNOSTIC. Tables are written only when `WRITE_ENABLED` is true (Delta, replaceWhere on `run_id`).
+
+Unit tests for the state machine: `python -m pytest tests`.
+
 ## Files
 
 - `notebooks/phase1_diagnostics.py`: Phase 1 diagnostics D0–D7
 - `params/research-0.1.yaml`: parameter skeleton, all null until decided; research grids are illustrative
-- `config/scope.example.json`: template for the local scope config
+- `config/scope.example.json`: template for the local scope config (round 1)
+- `config/phase2.example.json`: template for round 2 and Phase 2 (placeholders only)
+- `notebooks/phase2_engine.py`: Phase 2 consolidation engine and KPIs
+- `auth_retry/state_machine.py`: per-key linking state machine (pure Python)
+- `tests/test_state_machine.py`: 22 scenario tests

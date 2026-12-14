@@ -87,11 +87,20 @@ DESCRIPTOR_PREFIX_LENS = [22, 25]   # ISO 8583 DE43 name-subfield widths (Master
 STAN_WRAP_PREV_MIN = 999900
 STAN_WRAP_NEXT_MAX = 999            # illustrative diagnostic threshold for "a low value"
 
-# ---- D7 gate: leave as None until Phase 1 results are reviewed and the mappings are approved ----
-EVENT_TS_KEY = None        # one of CLOCK_COLS keys, e.g. "CREATED", only after D1 is reviewed
-OUTCOME_CASE_SQL = None    # approved crosswalk as a total CASE expression -> APPROVED|PARTIAL_APPROVED|DECLINED|NOT_A_DECISION|UNKNOWN
-CHANNEL_CASE_SQL = None    # approved channel map as a total CASE expression -> CP|CNP_ECOM|CNP_MOTO|MIT|UNKNOWN
-MERCHANT_KEY_SQL = None    # approved canonical-merchant expression (NULL = no canonical merchant)
+# ---- Round-2 gates: read from the SAME private config file; absent = None = gated cell stays locked ----
+# Deployment-specific meanings (status codes, channel labels) never live in this public notebook. Expressions marked
+# "on b" are evaluated on the D0 base view: ID/code columns as trimmed strings, amounts as <COL>_dec decimals,
+# timestamps as ts_<COL>, plus mid_<CLOCK> (bool) and d_date. Expressions marked "on raw" use source column names.
+ROUND = int(_scope_cfg.get("ROUND", 1))                      # 1 = full profiling bundle; 2 = R + lifecycle + D7 bundle
+EVENT_TS_KEY = _scope_cfg.get("EVENT_TS_KEY")                # one of CLOCK_COLS keys, e.g. "CREATED"
+OUTCOME_CASE_SQL = _scope_cfg.get("OUTCOME_CASE_SQL")        # on b: total CASE -> APPROVED|PARTIAL_APPROVED|DECLINED|NOT_A_DECISION|UNKNOWN
+CHANNEL_CASE_SQL = _scope_cfg.get("CHANNEL_CASE_SQL")        # on b: total CASE -> CP|CNP_ECOM|CNP_MOTO|MIT|IPP|UNKNOWN
+MERCHANT_KEY_SQL = _scope_cfg.get("MERCHANT_KEY_SQL")        # on b: canonical merchant (NULL = none)
+CLOCK_REALTIME_SQL = _scope_cfg.get("CLOCK_REALTIME_SQL")    # on b: TRUE where the event clock is usable intraday
+HOLDOUT_SQL = _scope_cfg.get("HOLDOUT_SQL")                  # on b: label of a held-out population, NULL otherwise
+_gate_bad = [k for k, v in _scope_cfg.items() if isinstance(v, str) and "REPLACE_ME" in v]
+if _gate_bad:
+    raise ValueError(f"STOP: scope config still has placeholders for: {_gate_bad}")
 GAP_BIN_EDGES_S = [0, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400,
                    21600, 43200, 86400, 172800, 259200, 432000, 604800]   # profiling bins (seconds), not windows
 
@@ -131,16 +140,25 @@ def emit(name, df, order=None, max_rows=TOP_N, total=None, note=""):
         print(pdf.to_string())
     return pdf
 
-def bundle(prefix=None):
-    """Print emitted results as CSV text for pasting back. prefix limits to names starting with it."""
-    print("=== auth-retry Phase 1 bundle ===")
-    print(f"table={SOURCE_TABLE} | scope: {SCOPE_FILTER_SQL} | "
-          f"session_tz={spark.conf.get('spark.sql.session.timeZone')}")
+def bundle(prefix=None, exclude=()):
+    """Print emitted results as CSV text for pasting back. prefix (str or tuple) limits to names starting with it.
+    If the config has BUNDLE_PATH (a /Workspace/... file path), the same text is also written there, so a long
+    bundle survives the notebook's output-size limit. Aggregates only, like everything emitted."""
+    lines = ["=== auth-retry Phase 1 bundle ===",
+             f"table={SOURCE_TABLE} | scope: {SCOPE_FILTER_SQL} | "
+             f"session_tz={spark.conf.get('spark.sql.session.timeZone')}"]
     for name, (pdf, note, truncated) in RESULTS.items():
-        if prefix and not name.startswith(prefix):
+        if (prefix and not name.startswith(prefix)) or name in exclude:
             continue
-        print(f"\n### {name}{' [TRUNCATED]' if truncated else ''}{(' -- ' + note) if note else ''}")
-        print(pdf.to_csv(index=False).strip())
+        lines.append(f"\n### {name}{' [TRUNCATED]' if truncated else ''}{(' -- ' + note) if note else ''}")
+        lines.append(pdf.to_csv(index=False).strip())
+    text = "\n".join(lines)
+    print(text)
+    path = _scope_cfg.get("BUNDLE_PATH")
+    if path:
+        with open(path, "w") as fh:
+            fh.write(text)
+        print(f"\n(bundle also written to {path})")
 
 def sh(cond):
     """Share of rows where cond is true; NULL counts as false so every share has the same denominator."""
@@ -824,10 +842,12 @@ emit("D6_OPTIONAL_top_multi_descriptor_merchants", top_m, order=[F.desc("nd_desc
 import re
 from functools import reduce
 
-LIFECYCLE_MSG_SQL = None       # SQL predicate on RAW source columns: rows that are standalone lifecycle messages
-PARENT_CANDIDATE_SQL = None    # SQL predicate on RAW source columns: rows that can be an original authorization
-TID_CANDIDATE_COL = None       # column holding the network transaction identifier, if P1-L2 finds one (O-01)
-REPLACEMENT_AMOUNT_COL = None  # column holding a partial-reversal replacement amount, if P1-L2 finds one (O-02)
+# Read from the private config (absent = None = gated). On raw: SQL predicates use source column names.
+LIFECYCLE_MSG_SQL = _scope_cfg.get("LIFECYCLE_MSG_SQL")            # on raw: rows treated as lifecycle children
+PARENT_CANDIDATE_SQL = _scope_cfg.get("PARENT_CANDIDATE_SQL")      # on raw: rows that can be an original authorization
+TID_CANDIDATE_COL = _scope_cfg.get("TID_CANDIDATE_COL")            # network transaction identifier column (O-01)
+TID_VALID_REGEX = _scope_cfg.get("TID_VALID_REGEX")                # values not matching are treated as missing (placeholders)
+REPLACEMENT_AMOUNT_COL = _scope_cfg.get("REPLACEMENT_AMOUNT_COL")  # partial-reversal replacement amount column (O-02)
 
 # Column-NAME search terms for P1-L1 (MTI) and P1-L2 (regex, case-insensitive). Illustrative search terms, not
 # issuer facts. A name match proves nothing about meaning (working rule 6): P1-L2 only lists candidates.
@@ -990,7 +1010,8 @@ else:
         nstr("SYSTEMS_TRACE_AUDIT_NUMBER").alias("stan"),
         F.to_date(to_ts("DATE_AND_TIME")).alias("d_date"),
         F.to_date(to_ts("LOCAL_TRANSACTION_DATE_TIME")).alias("local_date"),
-        (nstr(TID_CANDIDATE_COL) if TID_CANDIDATE_COL else F.lit(None).cast("string")).alias("tid"),
+        ((F.when(nstr(TID_CANDIDATE_COL).rlike(TID_VALID_REGEX), nstr(TID_CANDIDATE_COL)) if TID_VALID_REGEX
+          else nstr(TID_CANDIDATE_COL)) if TID_CANDIDATE_COL else F.lit(None).cast("string")).alias("tid"),
         F.expr("try_cast(trim(cast(SOURCE_CURRENCY_AMOUNT as string)) as decimal(38,6))").alias("amt"),
         nstr("SOURCE_CURRENCY").alias("ccy"),
         (nstr(REPLACEMENT_AMOUNT_COL).isNotNull() if REPLACEMENT_AMOUNT_COL
@@ -1163,7 +1184,112 @@ emit("P1L7_attributes_by_outcome_POTENTIAL",
 # COMMAND ----------
 
 # =========================== BUNDLE (round 1): paste this output back ===========================
-bundle()
+if ROUND == 1:
+    bundle()
+else:
+    print("ROUND = 2: round-1 bundle skipped; the round-2 bundle prints at the end of the notebook.")
+
+# COMMAND ----------
+
+# =========================== R: round-1b profiles (aggregates only) ===========================
+# Identify the two large populations, finalise the channel map, find the scheme field, test the network-ID candidate,
+# explain the empty acquirer, and profile the two crosswalk unknowns. Population flags are DIAGNOSTIC definitions:
+#   popA = ORIGINAL_TRX_AMOUNT filled OR source amount negative
+#   popB = DATE_TIME_STAMP exactly midnight (dts) / LOCAL_TRANSACTION_DATE_TIME exactly midnight (local)
+_rc = lambda c: nstr(c) if c in raw.columns else F.lit(None).cast("string")
+_amt = F.col("SOURCE_CURRENCY_AMOUNT").cast("decimal(38,7)")
+_otx = F.col("ORIGINAL_TRX_AMOUNT").cast("decimal(38,7)")
+_mid = lambda c: F.coalesce(F.date_format(F.col(c), "HH:mm:ss") == "00:00:00", F.lit(False))
+_popA = _otx.isNotNull() | F.coalesce(_amt < 0, F.lit(False))
+_label = (F.when(_popA, "A").when(_mid("DATE_TIME_STAMP") & _mid("LOCAL_TRANSACTION_DATE_TIME"), "B_both")
+           .when(_mid("DATE_TIME_STAMP"), "B_dts_only").when(_mid("LOCAL_TRANSACTION_DATE_TIME"), "B_local_only")
+           .otherwise("other"))
+rs = scoped.select(
+    _label.alias("pop"),
+    _rc("AUTHORISATION_STATUS").alias("status"), _rc("RESPONSE_CODE").alias("resp"),
+    _rc("TYPE_OF_AUTHORISATION").alias("auth_type"), _rc("TRANSACTION_TYPE").alias("txn_type"),
+    _rc("CARD_PRESENT_FLAG").alias("cp_flag"),
+    F.substring(F.coalesce(_rc("POS_ENTRY_MODE"), F.lit("--")), 1, 2).alias("pos2"),
+    _rc("POS_CONDITION_CODE").alias("pos_cond"), _rc("ELECTRONIC_COMMERCE_IND").isNotNull().alias("eci_filled"),
+    F.when(_amt.isNull(), "null").when(_amt < 0, "neg").when(_amt == 0, "zero").otherwise("pos").alias("amt_sign"),
+    _rc("DOMESTIC_YN").alias("domestic"), _rc("MERCHANT_CATEGORY_CODE").alias("mcc"),
+    _rc("ACQUIRING_INSTITUTION_ID").isNull().alias("acq_empty"),
+    F.substring(_rc("CARD_NUMBER"), 1, 1).alias("card_first_digit"),
+    F.hour(F.col("CREATED_DATETIME")).alias("created_hour"),
+    _rc("AUTHORISATION_SOURCE").alias("auth_source"), _rc("NETWORK_AFFILIATION_ID").alias("network_affiliation"),
+    _rc("TRANSACTION_CODE_GROUP").alias("txn_code_group"), _rc("TRANSACTION_CODE_GROUP_2").alias("txn_code_group_2"),
+    _rc("AUTHORISATION_GROUP").alias("auth_group"), _rc("STATUS_CODE").alias("status_code"),
+    _rc("GL_SOURCE_SYSTEM_ID").alias("gl_source_system"), _rc("CREATED_DOMAIN").alias("created_domain"),
+    _rc("REJECT_REASON_CODE").alias("reject_reason"),
+)
+try:
+    rs = rs.persist()
+except Exception as e:
+    print("persist not available:", type(e).__name__)
+_cnt = F.count("*").alias("n")
+_appr_like = F.sum(F.col("status").isin("001", "002", "004").cast("int")).alias("n_status_001_002_004")
+_s999 = F.sum((F.col("status") == "999").cast("int")).alias("n_status_999")
+
+# R1: what populations A and B are
+emit("R1a_population_sizes", rs.groupBy("pop").agg(_cnt), order=["pop"], total=n_rows)
+emit("R1b_population_profile", rs.groupBy("pop", "status", "resp", "auth_type", "txn_type", "cp_flag", "pos2", "pos_cond",
+                                          "amt_sign", "domestic").agg(_cnt),
+     order=[F.desc("n")], max_rows=200, total=n_rows)
+_m = rs.groupBy("pop", "mcc").agg(_cnt)
+emit("R1c_population_top_mcc", _m.withColumn("rk", F.row_number().over(W.partitionBy("pop").orderBy(F.desc("n"))))
+     .where("rk <= 10").drop("rk"), order=["pop", F.desc("n")], max_rows=60)
+emit("R1d_population_created_hour", rs.groupBy("pop", "created_hour").agg(_cnt), order=["pop", "created_hour"], max_rows=150)
+emit("R1e_population_system_fields", rs.groupBy("pop", "auth_source", "txn_code_group", "auth_group", "status_code",
+                                                "gl_source_system", "created_domain").agg(_cnt),
+     order=[F.desc("n")], max_rows=120, total=n_rows)
+
+# R2: channel map evidence
+emit("R2_channel_evidence", rs.groupBy("txn_type", "cp_flag", "pos2", "eci_filled", "pos_cond")
+     .agg(_cnt, _appr_like, _s999, F.sum((F.col("pop") == "A").cast("int")).alias("n_popA"),
+          F.sum(F.col("pop").startswith("B").cast("int")).alias("n_popB")),
+     order=[F.desc("n")], max_rows=200, total=n_rows)
+
+# R3: scheme / system marker fields (value counts, by card first digit)
+_r3 = []
+for _f in ["network_affiliation", "auth_source", "txn_code_group", "txn_code_group_2", "auth_group", "status_code",
+           "gl_source_system", "created_domain"]:
+    _r3.append(rs.groupBy(F.lit(_f).alias("field"), F.col(_f).alias("value"), "card_first_digit").agg(_cnt))
+_r3df = reduce(lambda a, c: a.unionByName(c), _r3)
+emit("R3_system_field_values", _r3df.withColumn("rk", F.row_number().over(W.partitionBy("field").orderBy(F.desc("n"))))
+     .where("rk <= 40").drop("rk"), order=["field", F.desc("n")], max_rows=320)
+
+# R4: network-ID candidate behaviour (only values matching TID_VALID_REGEX, if set)
+if TID_CANDIDATE_COL and TID_CANDIDATE_COL in raw.columns:
+    _tid = nstr(TID_CANDIDATE_COL)
+    if TID_VALID_REGEX:
+        _tid = F.when(_tid.rlike(TID_VALID_REGEX), _tid)
+    t4 = (scoped.select(_tid.alias("tid"), nstr("CARD_NUMBER").alias("card"), nstr("AUTHORISATION_STATUS").alias("status"),
+                        F.col("CREATED_DATETIME").alias("cts"))
+                .where(F.col("tid").isNotNull()))
+    g4 = t4.groupBy("card", "tid").agg(F.count("*").alias("size"), F.collect_set("status").alias("st"),
+                                       secs("max(cts)", "min(cts)").alias("span_s"))
+    _sz = F.when(F.col("size") == 1, "1").when(F.col("size") == 2, "2").when(F.col("size") <= 5, "3-5").otherwise("6+")
+    emit("R4a_tid_group_sizes_within_card", g4.groupBy(_sz.alias("size")).agg(F.count("*").alias("groups"),
+         F.sum("size").alias("rows"),
+         sh(F.array_contains("st", "001") & (F.array_contains("st", "002") | F.array_contains("st", "004"))).alias("sh_001_with_002_004"),
+         sh(F.size("st") > 1).alias("sh_multi_status"),
+         F.percentile_approx("span_s", [0.5, 0.9, 0.99], 1000).cast("string").alias("span_s_p50_90_99")),
+         order=["size"])
+    emit("R4b_tid_reuse_across_cards", t4.groupBy("tid").agg(F.countDistinct("card").alias("nd")).groupBy(
+         F.when(F.col("nd") == 1, "1").when(F.col("nd") <= 5, "2-5").otherwise("6+").alias("cards_per_tid"))
+         .agg(F.count("*").alias("tids")), order=["cards_per_tid"])
+else:
+    emit("R4_status", pd.DataFrame([{"status": "SKIPPED", "reason": "TID_CANDIDATE_COL not set in config"}]))
+
+# R5: empty acquirer
+emit("R5_acquirer_empty", rs.groupBy("card_first_digit", "txn_type", "pop", "acq_empty").agg(_cnt),
+     order=[F.desc("n")], max_rows=150, total=n_rows)
+
+# R6: the two crosswalk unknowns
+emit("R6a_status003_nonzero", rs.where("status = '003' AND amt_sign <> 'zero'")
+     .groupBy("resp", "txn_type", "auth_source", "pop", "mcc").agg(_cnt), order=[F.desc("n")], max_rows=80)
+emit("R6b_status999_resp00", rs.where("status = '999' AND resp = '00'")
+     .groupBy("reject_reason", "txn_type", "auth_source", "amt_sign").agg(_cnt), order=[F.desc("n")], max_rows=80)
 
 # COMMAND ----------
 
@@ -1179,15 +1305,22 @@ for pname in ["OUTCOME_CASE_SQL", "CHANNEL_CASE_SQL", "MERCHANT_KEY_SQL"]:
     _require(globals()[pname], f"{pname} not set. It must be the approved mapping, not a guess.")
 
 OUTCOMES = {"APPROVED", "PARTIAL_APPROVED", "DECLINED", "NOT_A_DECISION", "UNKNOWN"}
-CHANNELS = {"CP", "CNP_ECOM", "CNP_MOTO", "MIT", "UNKNOWN"}
+CHANNELS = {"CP", "CNP_ECOM", "CNP_MOTO", "MIT", "IPP", "UNKNOWN"}
 ets = "ts_" + CLOCK_COLS[EVENT_TS_KEY]
 d7 = (b.withColumn("outcome", F.expr(OUTCOME_CASE_SQL)).withColumn("ch", F.expr(CHANNEL_CASE_SQL))
-       .withColumn("merchant_key", F.expr(MERCHANT_KEY_SQL)).withColumn("ets", F.col(ets)))
+       .withColumn("merchant_key", F.expr(MERCHANT_KEY_SQL)).withColumn("ets", F.col(ets))
+       .withColumn("holdout", F.expr(HOLDOUT_SQL) if HOLDOUT_SQL else F.lit(None).cast("string"))
+       .withColumn("clock_rt", F.coalesce(F.expr(CLOCK_REALTIME_SQL), F.lit(False)) if CLOCK_REALTIME_SQL
+                   else F.lit(True)))
+if not CLOCK_REALTIME_SQL:
+    print("WARNING: CLOCK_REALTIME_SQL not set: batch-stamped rows are NOT separated from the gap curves.")
 chk = d7.groupBy("outcome", "ch").count().toPandas()
 bad = chk[~chk["outcome"].isin(OUTCOMES) | ~chk["ch"].isin(CHANNELS)]
 _require(bad.empty, f"crosswalk/channel map not total or out of vocabulary:\n{bad}")
 
-excl = (F.when(F.col("ets").isNull(), "no_event_ts").when(F.col("CARD_NUMBER").isNull(), "no_card")
+excl = (F.when(F.col("holdout").isNotNull(), F.concat(F.lit("holdout_"), F.col("holdout")))
+         .when(F.col("ets").isNull(), "no_event_ts").when(~F.col("clock_rt"), "clock_not_realtime")
+         .when(F.col("CARD_NUMBER").isNull(), "no_card")
          .when(F.col("merchant_key").isNull(), "no_canonical_merchant")
          .when(F.col("SOURCE_CURRENCY_AMOUNT_dec").isNull() | F.col("SOURCE_CURRENCY").isNull(), "no_amount_or_ccy")
          .when(~F.col("outcome").isin("APPROVED", "PARTIAL_APPROVED", "DECLINED"), F.concat(F.lit("outcome_"), "outcome")))
@@ -1289,4 +1422,4 @@ emit("D7b_run_spans", r.groupBy("ch").agg(
      note="uncapped runs; span percentiles include single-decline runs (span 0) in the first column")
 
 print("\n\n")
-bundle(prefix="D7")   # round-2 bundle: paste this back after D7 runs
+bundle(prefix=("R", "P1L3", "P1L4", "P1L5a", "P1L6", "D7"), exclude=("D7a_gap_counts",))   # round-2 bundle

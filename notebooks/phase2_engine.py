@@ -1,0 +1,356 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Auth retry consolidation: Phase 2 engine (V1)
+# MAGIC
+# MAGIC Builds attempts, decline episodes, purchase journeys and KPIs. **Solution A** (strict floor) or **B**
+# MAGIC (hierarchical rules + state machine) is chosen in the config. Deployment-specific meanings (status codes,
+# MAGIC channel labels, holdouts, windows) live only in the private config file named in the widget.
+# MAGIC
+# MAGIC Safeguards: no defaults (missing settings stop the run); every source row ends in the attempt table with a
+# MAGIC result or an exclusion reason; CRITICAL checks block publication; results stay DIAGNOSTIC until the clock is
+# MAGIC validated and held-out populations are resolved; writes are off unless `WRITE_ENABLED` is true and then
+# MAGIC replace this run's rows (no appends of duplicates).
+# MAGIC
+# MAGIC | Cell | Purpose |
+# MAGIC |---|---|
+# MAGIC | 1 | Config and run identity |
+# MAGIC | 2 | Base view (same column conventions as the Phase 1 base view) |
+# MAGIC | 3 | Outcome, lifecycle, channel, merchant, holdout, exclusions |
+# MAGIC | 4 | Retry state machine per match key |
+# MAGIC | 5 | L3 tags (possible retries, never consolidated) |
+# MAGIC | 6 | Attempt, episode and journey tables |
+# MAGIC | 7 | KPIs and reconciliation |
+# MAGIC | 8 | Checks, publication status, output |
+
+# COMMAND ----------
+
+# =========================== 1. CONFIG AND RUN IDENTITY ===========================
+ENGINE_VERSION = "phase2-v1.0"
+
+import hashlib, json, os, sys
+import pandas as pd
+from pyspark.sql import functions as F, Window as W, types as T
+
+dbutils.widgets.text("CONFIG_PATH", "", "Config JSON (full workspace path)")
+CONFIG_PATH = dbutils.widgets.get("CONFIG_PATH").strip()
+if not CONFIG_PATH or not os.path.isfile(CONFIG_PATH):
+    raise FileNotFoundError(f"STOP: config not found at {CONFIG_PATH!r}. Enter the full /Workspace/... path in the widget.")
+with open(CONFIG_PATH) as _fh:
+    CFG = json.load(_fh)
+
+REQUIRED = {
+    "SOURCE_TABLE": str, "SCOPE_FILTER_SQL": str, "EXPECTED_ROWS": int, "SCOPE_START": str, "SCOPE_END": str,
+    "SOLUTION": str, "EVENT_TS_COL": str, "CLOCK_VALIDATED": bool, "CLOCK_REALTIME_SQL": str,
+    "OUTCOME_CASE_SQL": str, "LIFECYCLE_CASE_SQL": str, "CHANNEL_CASE_SQL": str, "MERCHANT_KEY_SQL": str,
+    "HOLDOUT_SQL": str, "NSF_SQL": str, "NO_LINK_MCC": list, "NO_LINK_CHANNELS": list, "WINDOWS": dict,
+    "MIT_RESUBMISSION_INDICATOR": bool, "H_RECOVERY_S": int, "UNKNOWN_MAX_SHARE": float,
+    "OVERSIZED_KEY_ROWS": int, "HOLDOUTS_RESOLVED": bool, "WRITE_ENABLED": bool, "OUTPUT_SCHEMA": str,
+}
+_problems = []
+for k, typ in REQUIRED.items():
+    v = CFG.get(k)
+    if v is None or (typ is float and not isinstance(v, (int, float))) or (typ is not float and not isinstance(v, typ)) \
+            or (typ is int and isinstance(v, bool)):
+        _problems.append(f"{k} (expected {typ.__name__}, got {v!r})")
+    elif isinstance(v, str) and ("REPLACE_ME" in v or not v.strip()):
+        _problems.append(f"{k} (placeholder or empty)")
+if _problems:
+    raise ValueError("STOP: config missing or invalid (no defaults by design):\n  " + "\n  ".join(_problems))
+if CFG["SOLUTION"] not in ("A", "B"):
+    raise ValueError("STOP: SOLUTION must be 'A' or 'B'")
+MERCHANT_KEY_QUALITY_SQL = CFG.get("MERCHANT_KEY_QUALITY_SQL")   # optional: 'FULL' | 'DESCRIPTOR_ONLY'
+
+# Pure-Python state machine from the repo, shipped to workers by value
+sys.path.insert(0, os.path.abspath(os.path.join(os.getcwd(), "..")))
+import auth_retry.state_machine as SM
+try:
+    from pyspark import cloudpickle as _cp
+    _cp.register_pickle_by_value(SM)
+except Exception as _e:
+    print("register_pickle_by_value unavailable:", type(_e).__name__, "- workers must be able to import auth_retry")
+LIMITS = SM.make_limits(CFG["WINDOWS"])
+
+_cfg_json = json.dumps(CFG, sort_keys=True, default=str)
+RUN_ID = hashlib.sha256((_cfg_json + "|" + ENGINE_VERSION).encode()).hexdigest()[:16]
+print(f"RUN_ID {RUN_ID} | engine {ENGINE_VERSION} | solution {CFG['SOLUTION']} | session tz "
+      f"{spark.conf.get('spark.sql.session.timeZone')}")
+
+def _require(cond, msg):
+    if not cond:
+        raise ValueError("STOP: " + msg)
+
+def secs(a, b):
+    return (F.expr(f"unix_micros({a})") - F.expr(f"unix_micros({b})")) / 1e6
+
+# COMMAND ----------
+
+# =========================== 2. BASE VIEW ===========================
+# Same conventions as the Phase 1 base view, so config expressions are written once for both:
+#   string columns trimmed, empty -> NULL (same name); decimals also as <COL>_dec; timestamps/dates as ts_<COL>;
+#   mid_CREATED / mid_DTS / mid_LOCAL = clock value exactly midnight.
+raw = spark.table(CFG["SOURCE_TABLE"])
+scoped = raw.where(F.expr(CFG["SCOPE_FILTER_SQL"]))
+_sel = []
+for c, t in raw.dtypes:
+    if t == "string":
+        v = F.trim(F.col(c))
+        _sel.append(F.when(v == "", F.lit(None)).otherwise(v).alias(c))
+    else:
+        _sel.append(F.col(c))
+        if t.startswith("decimal"):
+            _sel.append(F.col(c).cast("decimal(38,7)").alias(c + "_dec"))
+        if t.startswith("timestamp") or t == "date":
+            _sel.append(F.col(c).cast("timestamp").alias("ts_" + c))
+base = scoped.select(*_sel)
+for k, c in {"CREATED": "CREATED_DATETIME", "DTS": "DATE_TIME_STAMP", "LOCAL": "LOCAL_TRANSACTION_DATE_TIME"}.items():
+    if c in raw.columns:
+        base = base.withColumn(f"mid_{k}", F.coalesce(F.date_format(F.col("ts_" + c), "HH:mm:ss") == "00:00:00",
+                                                      F.lit(False)))
+n_g0 = base.count()
+print(f"Scoped rows: {n_g0:,} (expected {CFG['EXPECTED_ROWS']:,})")
+_require(n_g0 == CFG["EXPECTED_ROWS"], "row count differs from EXPECTED_ROWS")
+
+# COMMAND ----------
+
+# =========================== 3. CLASSIFICATION AND EXCLUSIONS ===========================
+OUTCOMES = {"APPROVED", "PARTIAL_APPROVED", "DECLINED", "NOT_A_DECISION", "UNKNOWN"}
+CHANNELS = {"CP", "CNP_ECOM", "CNP_MOTO", "MIT", "IPP", "UNKNOWN"}
+LIFECYCLES = {"OPEN", "REVERSED", "PARTIALLY_REVERSED", "UNKNOWN"}
+
+amt = F.col("SOURCE_CURRENCY_AMOUNT_dec")
+g1 = (base
+      .withColumn("attempt_id", F.sha2(F.col("ID").cast("string"), 256))
+      .withColumn("event_ts", F.col("ts_" + CFG["EVENT_TS_COL"]))
+      .withColumn("event_date", F.to_date("event_ts"))
+      .withColumn("clock_realtime", F.coalesce(F.expr(CFG["CLOCK_REALTIME_SQL"]), F.lit(False)))
+      .withColumn("decision_outcome", F.coalesce(F.expr(CFG["OUTCOME_CASE_SQL"]), F.lit("UNKNOWN")))
+      .withColumn("lifecycle_state", F.coalesce(F.expr(CFG["LIFECYCLE_CASE_SQL"]), F.lit("UNKNOWN")))
+      .withColumn("channel_class", F.coalesce(F.expr(CFG["CHANNEL_CASE_SQL"]), F.lit("UNKNOWN")))
+      .withColumn("merchant_key", F.expr(CFG["MERCHANT_KEY_SQL"]))
+      .withColumn("merchant_key_quality", F.expr(MERCHANT_KEY_QUALITY_SQL) if MERCHANT_KEY_QUALITY_SQL
+                  else F.when(F.col("merchant_key").isNotNull(), F.lit("FULL")))
+      .withColumn("holdout", F.expr(CFG["HOLDOUT_SQL"]))
+      .withColumn("is_nsf", F.coalesce(F.expr(CFG["NSF_SQL"]), F.lit(False))))
+
+g1 = g1.withColumn("exclusion_reason",
+    F.when(F.col("holdout").isNotNull(), F.concat(F.lit("holdout_"), F.col("holdout")))
+     .when(F.col("decision_outcome") == "NOT_A_DECISION", "not_a_decision")
+     .when(F.col("decision_outcome") == "UNKNOWN", "unknown_outcome")
+     .when(amt.isNull() | (amt <= 0), "zero_or_negative_amount")
+     .when(F.col("event_ts").isNull(), "no_event_ts"))
+g1 = g1.withColumn("link_block_reason",
+    F.when(F.col("exclusion_reason").isNotNull(), F.lit(None))
+     .when(~F.col("clock_realtime"), "clock_not_realtime")
+     .when(F.col("CARD_NUMBER").isNull(), "no_card")
+     .when(F.col("merchant_key").isNull(), "no_merchant")
+     .when(F.col("merchant_key_quality") != "FULL", "merchant_descriptor_only")
+     .when(F.col("channel_class").isin(*CFG["NO_LINK_CHANNELS"]), "channel_not_linked")
+     .when(F.col("MERCHANT_CATEGORY_CODE").isin(*CFG["NO_LINK_MCC"]), "no_link_mcc"))
+g1 = g1.withColumn("match_key", F.when(
+    F.col("exclusion_reason").isNull() & F.col("link_block_reason").isNull(),
+    F.sha2(F.concat_ws("|", "CARD_NUMBER", "merchant_key", amt.cast("string"), "SOURCE_CURRENCY", "channel_class"), 256)))
+try:
+    g1 = g1.persist()
+except Exception as _e:
+    print("persist not available:", type(_e).__name__)
+
+_voc = g1.groupBy("decision_outcome", "channel_class", "lifecycle_state").count().toPandas()
+_bad = _voc[~_voc.decision_outcome.isin(OUTCOMES) | ~_voc.channel_class.isin(CHANNELS) | ~_voc.lifecycle_state.isin(LIFECYCLES)]
+_require(_bad.empty, f"mapping produced values outside the vocabulary:\n{_bad}")
+
+# COMMAND ----------
+
+# =========================== 4. STATE MACHINE PER MATCH KEY ===========================
+_sm_schema = T.StructType([
+    T.StructField("attempt_id", T.StringType()), T.StructField("prev_attempt_id", T.StringType()),
+    T.StructField("gap_s", T.DoubleType()), T.StructField("link_tier", T.StringType()),
+    T.StructField("link_reason", T.StringType()), T.StructField("decline_episode_id", T.StringType()),
+    T.StructField("journey_id", T.StringType()), T.StructField("duplicate_decline_flag", T.BooleanType()),
+    T.StructField("adjusted_decline_count", T.IntegerType()), T.StructField("approval_count", T.IntegerType()),
+    T.StructField("seq_in_journey", T.IntegerType()), T.StructField("n_max_trip", T.BooleanType()),
+    T.StructField("l3_tag", T.StringType()),
+])
+_SOL, _CV, _MIT = CFG["SOLUTION"], CFG["CLOCK_VALIDATED"], CFG["MIT_RESUBMISSION_INDICATOR"]
+_LIM = LIMITS
+
+def _run_key(pdf):
+    rows = [dict(attempt_id=r.attempt_id, sort_id=r.sort_id, event_ts=r.event_ts, event_date=r.event_date,
+                 outcome=r.decision_outcome, channel=r.channel_class) for r in pdf.itertuples(index=False)]
+    out = SM.link_key(rows, _LIM, solution=_SOL, clock_validated=_CV, mit_resubmission_indicator=_MIT)
+    return pd.DataFrame(out, columns=SM.OUTPUT_FIELDS)
+
+linkable = g1.where(F.col("match_key").isNotNull()).select(
+    "match_key", "attempt_id", F.col("ID").cast("decimal(38,0)").alias("sort_id"), "event_ts", "event_date",
+    "decision_outcome", "channel_class")
+key_sizes = linkable.groupBy("match_key").agg(F.count("*").alias("key_rows"))
+episodes = linkable.groupBy("match_key").applyInPandas(_run_key, schema=_sm_schema)
+
+# COMMAND ----------
+
+# =========================== 5. L3 TAGS (possible retries; never consolidated) ===========================
+# NSF decline followed by a LOWER amount, same card + merchant + currency, within that channel's W_SPAN.
+_span = F.create_map(*[x for ch, lim in LIMITS.items() for x in (F.lit(ch), F.lit(float(lim.w_span_s)))])
+cm = W.partitionBy("CARD_NUMBER", "merchant_key").orderBy("event_ts", "ID")
+l3_nsf = (g1.where(F.col("exclusion_reason").isNull() & F.col("merchant_key").isNotNull() & F.col("clock_realtime"))
+          .withColumn("next_attempt_id", F.lead("attempt_id").over(cm))
+          .withColumn("next_amt", F.lead("SOURCE_CURRENCY_AMOUNT_dec").over(cm))
+          .withColumn("next_ccy", F.lead("SOURCE_CURRENCY").over(cm))
+          .withColumn("next_ts", F.lead("event_ts").over(cm))
+          .where((F.col("decision_outcome") == "DECLINED") & F.col("is_nsf")
+                 & (F.col("next_ccy") == F.col("SOURCE_CURRENCY")) & (F.col("next_amt") < amt)
+                 & (secs("next_ts", "event_ts") <= _span[F.col("channel_class")]))
+          .select(F.col("next_attempt_id").alias("attempt_id"), F.col("attempt_id").alias("prev_attempt_id"),
+                  secs("next_ts", "event_ts").alias("gap_s"), F.lit("L3").alias("link_tier"),
+                  F.lit("NSF_LOWER_AMOUNT_FOLLOW_ON").alias("link_reason")))
+l3_sm = (episodes.where(F.col("l3_tag").isNotNull())
+         .select("attempt_id", "prev_attempt_id", "gap_s", F.lit("L3").alias("link_tier"),
+                 F.col("l3_tag").alias("link_reason")))
+possible_follow_on = l3_nsf.unionByName(l3_sm)
+
+# COMMAND ----------
+
+# =========================== 6. ATTEMPT, EPISODE AND JOURNEY TABLES ===========================
+_elig = F.col("exclusion_reason").isNull()
+_is_dec = F.col("decision_outcome") == "DECLINED"
+_is_app = F.col("decision_outcome").isin("APPROVED", "PARTIAL_APPROVED")
+attempts = (g1.join(episodes.drop("l3_tag"), "attempt_id", "left")
+            .join(key_sizes, "match_key", "left")
+            .withColumn("oversized_key", F.coalesce(F.col("key_rows") > CFG["OVERSIZED_KEY_ROWS"], F.lit(False)))
+            .withColumn("journey_id", F.when(_elig, F.coalesce("journey_id", F.sha2(F.concat("attempt_id", F.lit("|J")), 256))))
+            .withColumn("decline_episode_id", F.when(_elig & _is_dec,
+                        F.coalesce("decline_episode_id", F.sha2(F.concat("attempt_id", F.lit("|E")), 256))))
+            .withColumn("adjusted_decline_count", F.when(_elig & _is_dec, F.coalesce("adjusted_decline_count", F.lit(1))).otherwise(0))
+            .withColumn("approval_count", F.when(_elig & _is_app, 1).otherwise(0))
+            .withColumn("duplicate_decline_flag", F.coalesce("duplicate_decline_flag", F.lit(False)))
+            .withColumn("n_max_trip", F.coalesce("n_max_trip", F.lit(False)))
+            .withColumn("link_tier", F.when(_elig, F.coalesce("link_tier", F.lit("L4"))))
+            .withColumn("in_scope", F.col("event_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
+                                                                 F.lit(CFG["SCOPE_END"]).cast("date")))
+            .withColumn("run_id", F.lit(RUN_ID)))
+
+episode_tbl = (attempts.where(F.col("decline_episode_id").isNotNull())
+    .groupBy("decline_episode_id", "journey_id")
+    .agg(F.min("event_ts").alias("episode_start_ts"), F.max("event_ts").alias("episode_end_ts"),
+         F.count("*").alias("n_declines"), F.min_by("RESPONSE_CODE", "event_ts").alias("first_response_code"),
+         F.max_by("RESPONSE_CODE", "event_ts").alias("last_response_code"),
+         F.collect_set("RESPONSE_CODE").alias("all_response_codes"),
+         F.min_by("is_nsf", "event_ts").alias("first_is_nsf"), F.max(F.col("is_nsf").cast("int")).alias("any_nsf"),
+         F.max_by("is_nsf", "event_ts").alias("last_is_nsf"), F.first("channel_class").alias("channel_class"),
+         F.max(F.col("n_max_trip").cast("int")).alias("n_max_trip"))
+    .withColumn("run_id", F.lit(RUN_ID)))
+
+_data_end = attempts.agg(F.max("event_ts")).first()[0]
+journey_tbl = (attempts.where(F.col("journey_id").isNotNull())
+    .groupBy("journey_id")
+    .agg(F.min("event_ts").alias("journey_start_ts"), F.max("event_ts").alias("journey_end_ts"),
+         F.count("*").alias("n_attempts"), F.sum("adjusted_decline_count").alias("n_episodes"),
+         F.sum(_is_dec.cast("int")).alias("n_declines"), F.max("approval_count").alias("eventually_approved"),
+         F.min_by("decision_outcome", "event_ts").alias("first_outcome"),
+         F.min_by("is_nsf", "event_ts").alias("first_is_nsf"),
+         F.min_by("SOURCE_CURRENCY_AMOUNT_dec", "event_ts").alias("first_source_amount"),
+         F.first("SOURCE_CURRENCY").alias("source_currency"),
+         F.min_by("CARDHOLDER_BILLING_AMOUNT_dec", "event_ts").alias("first_billing_amount"),
+         F.max(F.when(F.col("approval_count") == 1, F.col("lifecycle_state"))).alias("approval_lifecycle"),
+         F.first("channel_class").alias("channel_class"), F.first("TRANSACTION_TYPE").alias("transaction_type"),
+         F.max(F.col("oversized_key").cast("int")).alias("oversized_key"))
+    .withColumn("first_attempt_approved", (F.col("first_outcome") != "DECLINED").cast("int"))
+    .withColumn("report_month", F.date_trunc("month", "journey_start_ts"))
+    .withColumn("horizon_observed", (F.lit(_data_end).cast("timestamp").cast("long")
+                                     - F.col("journey_start_ts").cast("long")) >= CFG["H_RECOVERY_S"])
+    .withColumn("run_id", F.lit(RUN_ID)))
+
+# COMMAND ----------
+
+# =========================== 7. KPIs AND RECONCILIATION ===========================
+a = attempts.where("in_scope AND exclusion_reason IS NULL").withColumn("month", F.date_trunc("month", "event_date"))
+_att = a.groupBy("month", "channel_class").agg(
+    F.sum("approval_count").alias("A"), F.sum(_is_dec.cast("int")).alias("D_gross"),
+    F.sum("adjusted_decline_count").alias("E"), F.sum(F.col("duplicate_decline_flag").cast("int")).alias("D_merged"),
+    F.sum((_is_dec & F.col("is_nsf")).cast("int")).alias("D_nsf"))
+j = journey_tbl.where(F.to_date("journey_start_ts").between(F.lit(CFG["SCOPE_START"]).cast("date"),
+                                                            F.lit(CFG["SCOPE_END"]).cast("date")))
+_jr = j.groupBy(F.col("report_month").alias("month"), "channel_class").agg(
+    F.count("*").alias("J"), F.sum("first_attempt_approved").alias("J_first_approved"),
+    F.sum(F.col("horizon_observed").cast("int")).alias("J_obs"),
+    F.sum(F.when(F.col("horizon_observed"), F.col("eventually_approved")).otherwise(0)).alias("J_obs_approved"),
+    F.sum((F.col("first_is_nsf") & F.col("horizon_observed")).cast("int")).alias("J_nsf_obs"),
+    F.sum(F.when(F.col("first_is_nsf") & F.col("horizon_observed"), F.col("eventually_approved")).otherwise(0)).alias("J_nsf_recovered"),
+    F.sum(F.when(F.col("first_outcome") == "DECLINED", F.col("first_billing_amount"))).alias("declined_opportunity_billing_amt"))
+_div = lambda n, d: F.when(F.col(d) > 0, F.col(n) / F.col(d))
+kpi = (_att.join(_jr, ["month", "channel_class"], "full")
+       .withColumn("gross_approval_rate", F.col("A") / (F.col("A") + F.col("D_gross")))
+       .withColumn("eaar", F.col("A") / (F.col("A") + F.col("E")))
+       .withColumn("first_attempt_journey_rate", _div("J_first_approved", "J"))
+       .withColumn("eventual_journey_success", _div("J_obs_approved", "J_obs"))
+       .withColumn("nsf_recovery_rate", _div("J_nsf_recovered", "J_nsf_obs"))
+       .withColumn("run_id", F.lit(RUN_ID)).withColumn("solution", F.lit(_SOL)))
+
+reconciliation = (attempts.groupBy(F.coalesce("exclusion_reason", F.lit("eligible")).alias("exclusion_reason"),
+                                   F.coalesce("link_block_reason", F.lit("-")).alias("link_block_reason"),
+                                   "channel_class", "decision_outcome")
+                  .agg(F.count("*").alias("rows"), F.sum("SOURCE_CURRENCY_AMOUNT_dec").alias("source_amount_sum"))
+                  .withColumn("run_id", F.lit(RUN_ID)))
+
+# COMMAND ----------
+
+# =========================== 8. CHECKS, PUBLICATION STATUS, OUTPUT ===========================
+checks = []
+def check(name, ok, level, detail=""):
+    checks.append((name, "PASS" if ok else "FAIL", level, str(detail)))
+    print(f"[{'PASS' if ok else 'FAIL'}][{level}] {name} {detail}")
+
+n_att = attempts.count()
+check("every source row is in the attempt table", n_att == n_g0, "CRITICAL", f"g0={n_g0} attempts={n_att}")
+check("ID unique", attempts.select("ID").distinct().count() == n_att, "CRITICAL")
+_t = a.agg(F.sum(_is_dec.cast("int")).alias("d"), F.sum("adjusted_decline_count").alias("e"),
+           F.sum(F.col("duplicate_decline_flag").cast("int")).alias("m")).first()
+check("declines = episodes + merged retries", _t["d"] == _t["e"] + _t["m"], "CRITICAL", dict(_t.asDict()))
+check("no episode contains an approval",
+      attempts.where(F.col("decline_episode_id").isNotNull() & (F.col("approval_count") == 1)).limit(1).count() == 0, "CRITICAL")
+check("at most one approval per journey",
+      attempts.groupBy("journey_id").agg(F.sum("approval_count").alias("x")).where("x > 1").limit(1).count() == 0, "CRITICAL")
+_unk = attempts.where("exclusion_reason = 'unknown_outcome'").count() / max(n_att, 1)
+check(f"UNKNOWN outcome share <= {CFG['UNKNOWN_MAX_SHARE']:.2%}", _unk <= CFG["UNKNOWN_MAX_SHARE"], "CRITICAL", f"{_unk:.4%}")
+_info = attempts.agg(
+    F.sum((F.col("channel_class") == "UNKNOWN").cast("int")).alias("channel_unknown"),
+    F.sum(F.col("exclusion_reason").startswith("holdout_").cast("int")).alias("held_out"),
+    F.sum((F.col("link_block_reason") == "clock_not_realtime").cast("int")).alias("clock_not_realtime"),
+    F.sum(F.col("oversized_key").cast("int")).alias("rows_in_oversized_keys"),
+    F.sum(F.col("n_max_trip").cast("int")).alias("n_max_trips")).first().asDict()
+for k, v in _info.items():
+    check(f"info: {k}", True, "INFO", v)
+check("info: L3 possible follow-ons", True, "INFO", possible_follow_on.count())
+
+_critical_fail = [c for c in checks if c[2] == "CRITICAL" and c[1] == "FAIL"]
+_reasons = []
+if _critical_fail: _reasons.append("critical check failed")
+if not CFG["CLOCK_VALIDATED"]: _reasons.append("event clock not validated")
+if not CFG["HOLDOUTS_RESOLVED"]: _reasons.append("held-out populations not resolved")
+PUBLICATION_STATUS = "BLOCKED" if _critical_fail else ("DIAGNOSTIC" if _reasons else "CERTIFIED")
+print(f"\nPUBLICATION STATUS: {PUBLICATION_STATUS} {('- ' + '; '.join(_reasons)) if _reasons else ''}")
+kpi = kpi.withColumn("publication_status", F.lit(PUBLICATION_STATUS))
+dq = spark.createDataFrame(checks, "check STRING, status STRING, level STRING, detail STRING").withColumn("run_id", F.lit(RUN_ID))
+run_log = spark.createDataFrame([(RUN_ID, ENGINE_VERSION, _cfg_json, PUBLICATION_STATUS)],
+                                "run_id STRING, engine_version STRING, config_json STRING, publication_status STRING")
+
+display(kpi.orderBy("month", "channel_class"))
+display(reconciliation.orderBy(F.desc("rows")))
+display(dq)
+
+def _write(df, name):
+    full = f"{CFG['OUTPUT_SCHEMA']}.{name}"
+    if spark.catalog.tableExists(full):
+        df.write.format("delta").mode("overwrite").option("replaceWhere", f"run_id = '{RUN_ID}'").saveAsTable(full)
+    else:
+        df.write.format("delta").saveAsTable(full)
+
+if CFG["WRITE_ENABLED"]:
+    _write(dq, "auth_dq_log"); _write(run_log, "auth_run_log")
+    _require(not _critical_fail, "critical checks failed: only the DQ log and run log were written")
+    for name, df in [("auth_g1_attempt", attempts), ("auth_link_edge", possible_follow_on.withColumn("run_id", F.lit(RUN_ID))),
+                     ("auth_decline_episode", episode_tbl), ("auth_g2_journey", journey_tbl),
+                     ("auth_kpi_monthly", kpi), ("auth_reconciliation", reconciliation)]:
+        _write(df, name)
+    print("written to", CFG["OUTPUT_SCHEMA"])
+else:
+    print("WRITE_ENABLED is false: nothing written.")
