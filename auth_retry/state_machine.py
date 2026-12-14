@@ -24,7 +24,13 @@ Rules implemented (and asserted by tests/test_state_machine.py):
   * MIT links at L2 only when a validated resubmission indicator exists (mit_resubmission_indicator), on the
     same date or across dates (brief 15.7). Without it, a pair within the limits becomes an L3 tag, not a link.
   * Attempts must arrive with event_ts and sort_id set; NULLs are refused (they would make the order arbitrary).
+  * MIT billing cycle (brief 6.4): an MIT attempt whose time since the episode's first decline is at least
+    mit_cycle_min_gap_s is never linked to that episode ("the next billing cycle is never a retry"), not even
+    as an L3 tag. (Approvals already close the journey, so this guards decline-only runs across cycles.)
   * Solution "A" (strict floor): every channel uses the CP limits and the same-date rule.
+  * inclusive=True is the sensitivity variant: pairs that the strict run only TAGS as L3 (MIT without a
+    resubmission indicator, CNP/MIT across dates with an unvalidated clock) are merged with link_tier "L3".
+    Everything else is identical to the strict run. It is never the headline result.
 No defaults: every limit must be supplied.
 """
 from __future__ import annotations
@@ -96,9 +102,12 @@ OUTPUT_FIELDS = [
 
 
 def link_key(rows: Iterable[dict], limits: Dict[str, Limits], *, solution: str,
-             clock_validated: bool, mit_resubmission_indicator: bool) -> List[dict]:
+             clock_validated: bool, mit_resubmission_indicator: bool, mit_cycle_min_gap_s: float,
+             inclusive: bool = False) -> List[dict]:
     if solution not in ("A", "B"):
         raise ValueError(f"solution must be 'A' or 'B', got {solution!r}")
+    if not _is_number(mit_cycle_min_gap_s) or mit_cycle_min_gap_s <= 0:
+        raise ValueError(f"mit_cycle_min_gap_s must be a positive number, got {mit_cycle_min_gap_s!r}")
     rows = list(rows)
     bad = [r["attempt_id"] for r in rows if r["sort_id"] is None or r["event_ts"] is None]
     if bad:   # a NULL in the sort key would crash on the first tie, or order rows arbitrarily
@@ -133,6 +142,8 @@ def link_key(rows: Iterable[dict], limits: Dict[str, Limits], *, solution: str,
                 ok, reason = False, "GAP_EXCEEDED"
             elif span > lim.w_span_s:
                 ok, reason = False, "SPAN_EXCEEDED"
+            elif ch == "MIT" and span >= mit_cycle_min_gap_s:
+                ok, reason = False, "MIT_NEXT_CYCLE"      # never a retry, so no L3 tag either
             elif cross_day and same_date_only:
                 ok, reason = False, "CROSS_DATE_NOT_ALLOWED"
                 if solution == "B" and ch not in SAME_DATE_CHANNELS:  # CNP/MIT blocked only by the clock
@@ -143,11 +154,15 @@ def link_key(rows: Iterable[dict], limits: Dict[str, Limits], *, solution: str,
                 ok, l3_tag = False, reason
             else:
                 ok, reason = True, "WITHIN_LIMITS"
+        # Sensitivity variant: merge the pairs the strict run only tags as L3
+        if inclusive and l3_tag is not None:
+            ok = True
+        link_tier = "L3" if (ok and l3_tag is not None) else "L2"
 
         n_max_trip = False
         if outcome == "DECLINED":
             if ok and ep_n < lim.n_max:
-                tier, dup, adj = "L2", True, 0
+                tier, dup, adj = link_tier, True, 0
                 ep_n += 1
                 jr_seq += 1
             else:
@@ -162,7 +177,7 @@ def link_key(rows: Iterable[dict], limits: Dict[str, Limits], *, solution: str,
                 ep_id, jr_id, dup, adj, 0, jr_seq, n_max_trip, l3_tag))))
         else:
             if ok:
-                tier = "L2"
+                tier = link_tier
                 jr_seq += 1
             else:
                 tier = "L4"

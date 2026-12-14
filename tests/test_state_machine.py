@@ -15,6 +15,7 @@ LIM = make_limits({
     "MIT": {"W_GAP_S": 3 * 86400, "W_SPAN_S": 7 * 86400, "N_MAX": 5},
 })
 T0 = datetime(2025, 8, 15, 10, 0, 0)
+CYCLE = 25 * 86400   # MIT billing-cycle gap: TEST value only
 
 
 def seq(spec, channel="CP", start=T0):
@@ -29,7 +30,8 @@ def seq(spec, channel="CP", start=T0):
 
 def run(rows, solution="B", clock_validated=True, mit_ind=False):
     return link_key(rows, LIM, solution=solution, clock_validated=clock_validated,
-                    mit_resubmission_indicator=mit_ind)
+                    mit_resubmission_indicator=mit_ind,
+                    mit_cycle_min_gap_s=CYCLE)
 
 
 def counts(out):
@@ -95,7 +97,8 @@ def test_13_gap_ok_but_span_exceeded_new_episode():
                                  "CNP_ECOM": {"W_GAP_S": 1, "W_SPAN_S": 1, "N_MAX": 1},
                                  "CNP_MOTO": {"W_GAP_S": 1, "W_SPAN_S": 1, "N_MAX": 1},
                                  "MIT": {"W_GAP_S": 1, "W_SPAN_S": 1, "N_MAX": 1}}),
-                    solution="B", clock_validated=True, mit_resubmission_indicator=False)
+                    solution="B", clock_validated=True, mit_resubmission_indicator=False,
+                    mit_cycle_min_gap_s=CYCLE)
     assert [r["link_reason"] for r in out2][-1] == "SPAN_EXCEEDED"
     assert counts(out2)[2] == 2
 

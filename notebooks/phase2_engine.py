@@ -143,24 +143,33 @@ g1 = (base
       .withColumn("holdout", F.expr(CFG["HOLDOUT_SQL"]))
       .withColumn("is_nsf", F.coalesce(F.expr(CFG["NSF_SQL"]), F.lit(False))))
 
-g1 = g1.withColumn("exclusion_reason",
-    F.when(F.col("holdout").isNotNull(), F.concat(F.lit("holdout_"), F.col("holdout")))
-     .when(F.col("decision_outcome") == "NOT_A_DECISION", "not_a_decision")
-     .when(F.col("decision_outcome") == "UNKNOWN", "unknown_outcome")
-     .when(amt.isNull() | (amt <= 0), "zero_or_negative_amount")
-     .when(F.col("event_ts").isNull(), "no_event_ts"))
-g1 = g1.withColumn("link_block_reason",
-    F.when(F.col("exclusion_reason").isNotNull(), F.lit(None))
-     .when(~F.col("clock_realtime"), "clock_not_realtime")
-     .when(F.col("sort_id").isNull(), "no_numeric_id")
-     .when(F.col("CARD_NUMBER").isNull(), "no_card")
-     .when(F.col("merchant_key").isNull(), "no_merchant")
-     .when(F.col("merchant_key_quality") != "FULL", "merchant_descriptor_only")
-     .when(F.col("channel_class").isin(*CFG["NO_LINK_CHANNELS"]), "channel_not_linked")
-     .when(F.col("MERCHANT_CATEGORY_CODE").isin(*CFG["NO_LINK_MCC"]), "no_link_mcc"))
-g1 = g1.withColumn("match_key", F.when(
-    F.col("exclusion_reason").isNull() & F.col("link_block_reason").isNull(),
-    F.sha2(F.concat_ws("|", "CARD_NUMBER", "merchant_key", amt.cast("string"), "SOURCE_CURRENCY", "channel_class"), 256)))
+# Exclusion and link-block reasons: the SQL rules live in auth_retry/config.py (tested locally), first match wins
+g1 = g1.withColumn("exclusion_reason", F.expr(AC.case_sql(AC.EXCLUSION_RULES)))
+g1 = g1.withColumn("link_block_reason", F.when(F.col("exclusion_reason").isNull(),
+    F.expr(AC.case_sql(AC.link_block_rules(CFG["NO_LINK_CHANNELS"], CFG["NO_LINK_MCC"])))))
+
+# Match key = card + merchant key + exact amount + currency + channel, hashed. Keyed hash (HMAC-SHA256) when a
+# secret scope is configured; otherwise a plain SHA-256, which can be brute-forced from known card ranges.
+_payload = ("concat_ws('|', CARD_NUMBER, merchant_key, CAST(SOURCE_CURRENCY_AMOUNT_dec AS STRING), "
+            "SOURCE_CURRENCY, channel_class)")
+if CFG.get("KEY_HASH_SECRET_SCOPE"):
+    _ipad, _opad = AC.hmac_pads(dbutils.secrets.get(CFG["KEY_HASH_SECRET_SCOPE"], CFG["KEY_HASH_SECRET_KEY"]).encode())
+    _key_sql, KEY_HASH_MODE = AC.keyed_hash_sql(_payload, _ipad, _opad), "HMAC_SHA256"
+else:
+    _key_sql, KEY_HASH_MODE = f"sha2({_payload}, 256)", "SHA256_UNKEYED"
+    print("WARNING: KEY_HASH_SECRET_SCOPE not set: match_key is an unkeyed SHA-256 of the card number and other "
+          "fields. Set a secret scope before writing outputs that others can read.")
+_linkable_now = F.col("exclusion_reason").isNull() & F.col("link_block_reason").isNull()
+g1 = g1.withColumn("_key", F.when(_linkable_now, F.expr(_key_sql)))
+
+# Oversized match keys are link-blocked (brief 15.12) and reported, never linked silently
+# (group-and-join, not a window: a window would put every NULL-key row into one partition)
+_key_rows = g1.where(F.col("_key").isNotNull()).groupBy("_key").agg(F.count("*").alias("key_rows"))
+g1 = g1.join(_key_rows, "_key", "left")
+g1 = g1.withColumn("link_block_reason", F.coalesce(
+    "link_block_reason",
+    F.when(F.col("_key").isNotNull(), F.expr(AC.case_sql(AC.oversized_rule(CFG["OVERSIZED_KEY_ROWS"]))))))
+g1 = g1.withColumn("match_key", F.when(F.col("link_block_reason").isNull(), F.col("_key"))).drop("_key")
 try:
     g1 = g1.persist()
 except Exception as _e:
@@ -182,18 +191,25 @@ _sm_schema = T.StructType([
     T.StructField("seq_in_journey", T.IntegerType()), T.StructField("n_max_trip", T.BooleanType()),
     T.StructField("l3_tag", T.StringType()),
 ])
+_INCL_FIELDS = ["decline_episode_id", "journey_id", "duplicate_decline_flag", "adjusted_decline_count", "link_tier"]
+_sm_schema = T.StructType(_sm_schema.fields + [
+    T.StructField("incl_" + f.name, f.dataType) for f in _sm_schema.fields if f.name in _INCL_FIELDS])
 _SOL, _CV, _MIT = CFG["SOLUTION"], CFG["CLOCK_VALIDATED"], CFG["MIT_RESUBMISSION_INDICATOR"]
+_MCG = CFG["MIT_CYCLE_MIN_GAP_S"]
 _LIM = LIMITS
 
 def _run_key(pdf):
     rows = [dict(attempt_id=r.attempt_id, sort_id=r.sort_id, event_ts=r.event_ts, event_date=r.event_date,
                  outcome=r.decision_outcome, channel=r.channel_class) for r in pdf.itertuples(index=False)]
-    out = SM.link_key(rows, _LIM, solution=_SOL, clock_validated=_CV, mit_resubmission_indicator=_MIT)
-    return pd.DataFrame(out, columns=SM.OUTPUT_FIELDS)
+    kw = dict(solution=_SOL, clock_validated=_CV, mit_resubmission_indicator=_MIT, mit_cycle_min_gap_s=_MCG)
+    strict = pd.DataFrame(SM.link_key(rows, _LIM, **kw), columns=SM.OUTPUT_FIELDS)
+    # sensitivity variant: also merges the pairs the strict run only tags as L3 (never the headline)
+    incl = pd.DataFrame(SM.link_key(rows, _LIM, inclusive=True, **kw), columns=SM.OUTPUT_FIELDS)
+    incl = incl[["attempt_id"] + _INCL_FIELDS].rename(columns={f: "incl_" + f for f in _INCL_FIELDS})
+    return strict.merge(incl, on="attempt_id", how="left", validate="one_to_one")
 
 linkable = g1.where(F.col("match_key").isNotNull()).select(
     "match_key", "attempt_id", "sort_id", "event_ts", "event_date", "decision_outcome", "channel_class")
-key_sizes = linkable.groupBy("match_key").agg(F.count("*").alias("key_rows"))
 episodes = linkable.groupBy("match_key").applyInPandas(_run_key, schema=_sm_schema)
 
 # COMMAND ----------
@@ -225,8 +241,7 @@ _elig = F.col("exclusion_reason").isNull()
 _is_dec = F.col("decision_outcome") == "DECLINED"
 _is_app = F.col("decision_outcome").isin("APPROVED", "PARTIAL_APPROVED")
 attempts = (g1.join(episodes.drop("l3_tag"), "attempt_id", "left")
-            .join(key_sizes, "match_key", "left")
-            .withColumn("oversized_key", F.coalesce(F.col("key_rows") > CFG["OVERSIZED_KEY_ROWS"], F.lit(False)))
+            .withColumn("oversized_key", F.coalesce(F.col("link_block_reason") == "oversized_key", F.lit(False)))
             .withColumn("journey_id", F.when(_elig, F.coalesce("journey_id", F.sha2(F.concat("attempt_id", F.lit("|J")), 256))))
             .withColumn("decline_episode_id", F.when(_elig & _is_dec,
                         F.coalesce("decline_episode_id", F.sha2(F.concat("attempt_id", F.lit("|E")), 256))))
@@ -235,6 +250,11 @@ attempts = (g1.join(episodes.drop("l3_tag"), "attempt_id", "left")
             .withColumn("duplicate_decline_flag", F.coalesce("duplicate_decline_flag", F.lit(False)))
             .withColumn("n_max_trip", F.coalesce("n_max_trip", F.lit(False)))
             .withColumn("link_tier", F.when(_elig, F.coalesce("link_tier", F.lit("L4"))))
+            # inclusive (sensitivity) variant: unlinked eligible rows are their own episode / journey, as in strict
+            .withColumn("incl_adjusted_decline_count",
+                        F.when(_elig & _is_dec, F.coalesce("incl_adjusted_decline_count", F.lit(1))).otherwise(0))
+            .withColumn("incl_duplicate_decline_flag", F.coalesce("incl_duplicate_decline_flag", F.lit(False)))
+            .withColumn("incl_link_tier", F.when(_elig, F.coalesce("incl_link_tier", F.lit("L4"))))
             .withColumn("in_scope", F.col("report_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
                                                                   F.lit(CFG["SCOPE_END"]).cast("date")))
             .withColumn("run_id", F.lit(RUN_ID)))
@@ -278,7 +298,11 @@ a = attempts.where("in_scope AND exclusion_reason IS NULL").withColumn("month", 
 _att = a.groupBy("month", "channel_class").agg(
     F.sum("approval_count").alias("A"), F.sum(_is_dec.cast("int")).alias("D_gross"),
     F.sum("adjusted_decline_count").alias("E"), F.sum(F.col("duplicate_decline_flag").cast("int")).alias("D_merged"),
-    F.sum((_is_dec & F.col("is_nsf")).cast("int")).alias("D_nsf"))
+    F.sum((_is_dec & F.col("is_nsf")).cast("int")).alias("D_nsf"),
+    F.sum("incl_adjusted_decline_count").alias("E_incl"),
+    F.sum(F.col("incl_duplicate_decline_flag").cast("int")).alias("D_merged_incl"),
+    F.count("*").alias("rows_eligible"), F.sum(F.col("oversized_key").cast("int")).alias("rows_oversized"),
+    F.sum((_is_dec & F.col("oversized_key")).cast("int")).alias("D_oversized"))
 j = journey_tbl.where(F.col("journey_report_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
                                                           F.lit(CFG["SCOPE_END"]).cast("date")))
 _jr = j.groupBy(F.col("report_month").alias("month"), "channel_class").agg(
@@ -292,10 +316,20 @@ _div = lambda n, d: F.when(F.col(d) > 0, F.col(n) / F.col(d))
 kpi = (_att.join(_jr, ["month", "channel_class"], "full")
        .withColumn("gross_approval_rate", F.col("A") / (F.col("A") + F.col("D_gross")))
        .withColumn("eaar", F.col("A") / (F.col("A") + F.col("E")))
+       # sensitivity only: also merges L3-tagged pairs; publication_status applies to the strict eaar
+       .withColumn("eaar_inclusive", F.col("A") / (F.col("A") + F.col("E_incl")))
+       .withColumn("eaar_band_pp", (F.col("eaar_inclusive") - F.col("eaar")) * 100)
+       .withColumn("oversized_row_share", _div("rows_oversized", "rows_eligible"))
+       .withColumn("oversized_decline_share", _div("D_oversized", "D_gross"))
        .withColumn("first_attempt_journey_rate", _div("J_first_approved", "J"))
        .withColumn("eventual_journey_success", _div("J_obs_approved", "J_obs"))
        .withColumn("nsf_recovery_rate", _div("J_nsf_recovered", "J_nsf_obs"))
        .withColumn("run_id", F.lit(RUN_ID)).withColumn("solution", F.lit(_SOL)))
+
+# Outcome-mapping coverage (brief 15.3): every row, by mapped outcome
+outcome_coverage = spark.createDataFrame(pd.DataFrame(AC.coverage_rows(
+    {r["decision_outcome"]: r["count"] for r in g1.groupBy("decision_outcome").count().collect()}))) \
+    .withColumn("run_id", F.lit(RUN_ID))
 
 reconciliation = (attempts.groupBy(F.coalesce("exclusion_reason", F.lit("eligible")).alias("exclusion_reason"),
                                    F.coalesce("link_block_reason", F.lit("-")).alias("link_block_reason"),
@@ -317,6 +351,9 @@ check("ID unique", attempts.select("ID").distinct().count() == n_att, "CRITICAL"
 _t = a.agg(F.sum(_is_dec.cast("int")).alias("d"), F.sum("adjusted_decline_count").alias("e"),
            F.sum(F.col("duplicate_decline_flag").cast("int")).alias("m")).first()
 check("declines = episodes + merged retries", _t["d"] == _t["e"] + _t["m"], "CRITICAL", dict(_t.asDict()))
+_ti = a.agg(F.sum(_is_dec.cast("int")).alias("d"), F.sum("incl_adjusted_decline_count").alias("e"),
+            F.sum(F.col("incl_duplicate_decline_flag").cast("int")).alias("m")).first()
+check("inclusive: declines = episodes + merged retries", _ti["d"] == _ti["e"] + _ti["m"], "CRITICAL", dict(_ti.asDict()))
 check("no episode contains an approval",
       attempts.where(F.col("decline_episode_id").isNotNull() & (F.col("approval_count") == 1)).limit(1).count() == 0, "CRITICAL")
 check("at most one approval per journey",
@@ -333,6 +370,12 @@ _info = attempts.agg(
 for k, v in _info.items():
     check(f"info: {k}", True, "INFO", v)
 check("info: L3 possible follow-ons", True, "INFO", possible_follow_on.count())
+_ov = a.agg(F.count("*").alias("rows"), F.sum(F.col("oversized_key").cast("int")).alias("rows_ov"),
+            F.sum(_is_dec.cast("int")).alias("dec"), F.sum((_is_dec & F.col("oversized_key")).cast("int")).alias("dec_ov")).first()
+check(f"info: oversized keys (> {CFG['OVERSIZED_KEY_ROWS']} rows) link-blocked: share of eligible rows / declines", True,
+      "INFO", f"{(_ov['rows_ov'] or 0) / max(_ov['rows'] or 0, 1):.4%} / {(_ov['dec_ov'] or 0) / max(_ov['dec'] or 0, 1):.4%}")
+check("info: match_key hash", KEY_HASH_MODE == "HMAC_SHA256", "INFO",
+      KEY_HASH_MODE + ("" if KEY_HASH_MODE == "HMAC_SHA256" else " (WARNING: set KEY_HASH_SECRET_SCOPE)"))
 
 _critical_fail = [c for c in checks if c[2] == "CRITICAL" and c[1] == "FAIL"]
 _reasons = []
@@ -341,13 +384,15 @@ if not CFG["CLOCK_VALIDATED"]: _reasons.append("event clock not validated")
 if not CFG["HOLDOUTS_RESOLVED"]: _reasons.append("held-out populations not resolved")
 PUBLICATION_STATUS = "BLOCKED" if _critical_fail else ("DIAGNOSTIC" if _reasons else "CERTIFIED")
 print(f"\nPUBLICATION STATUS: {PUBLICATION_STATUS} {('- ' + '; '.join(_reasons)) if _reasons else ''}")
-kpi = kpi.withColumn("publication_status", F.lit(PUBLICATION_STATUS))
+kpi = (kpi.withColumn("publication_status", F.lit(PUBLICATION_STATUS))
+          .withColumn("publication_status_applies_to", F.lit("eaar (strict); eaar_inclusive is sensitivity only")))
 dq = spark.createDataFrame(checks, "check STRING, status STRING, level STRING, detail STRING").withColumn("run_id", F.lit(RUN_ID))
 run_log = spark.createDataFrame([(RUN_ID, ENGINE_VERSION, _cfg_json, PUBLICATION_STATUS)],
                                 "run_id STRING, engine_version STRING, config_json STRING, publication_status STRING")
 
 display(kpi.orderBy("month", "channel_class"))
 display(reconciliation.orderBy(F.desc("rows")))
+display(outcome_coverage)
 display(dq)
 
 def _write(df, name):
@@ -360,7 +405,8 @@ def _write(df, name):
 # Raw card and account numbers never leave this notebook (written tables keep match_key / attempt_id only)
 attempts_out = attempts.select(*AC.output_columns(attempts.columns, EXTRA_SENSITIVE_COLUMNS))
 for _name, _df in [("attempts", attempts_out), ("episodes", episode_tbl), ("journeys", journey_tbl), ("kpi", kpi),
-                   ("reconciliation", reconciliation), ("possible_follow_on", possible_follow_on)]:
+                   ("reconciliation", reconciliation), ("possible_follow_on", possible_follow_on),
+                   ("outcome_coverage", outcome_coverage)]:
     _leak = set(_df.columns) - set(AC.output_columns(_df.columns, EXTRA_SENSITIVE_COLUMNS))
     _require(not _leak, f"output {_name} would carry sensitive columns {sorted(_leak)}")
 
@@ -369,7 +415,8 @@ if CFG["WRITE_ENABLED"]:
     _require(not _critical_fail, "critical checks failed: only the DQ log and run log were written")
     for name, df in [("auth_g1_attempt", attempts_out),("auth_link_edge", possible_follow_on.withColumn("run_id", F.lit(RUN_ID))),
                      ("auth_decline_episode", episode_tbl), ("auth_g2_journey", journey_tbl),
-                     ("auth_kpi_monthly", kpi), ("auth_reconciliation", reconciliation)]:
+                     ("auth_kpi_monthly", kpi), ("auth_reconciliation", reconciliation),
+                     ("auth_outcome_coverage", outcome_coverage)]:
         _write(df, name)
     print("written to", CFG["OUTPUT_SCHEMA"])
 else:

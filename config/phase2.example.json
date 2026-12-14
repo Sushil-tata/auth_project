@@ -57,11 +57,15 @@
     }
   },
   "MIT_RESUBMISSION_INDICATOR": false,
+  "MIT_CYCLE_MIN_GAP_S": "REPLACE_ME_seconds: an MIT attempt this long after the episode's first decline is the next billing cycle, never a retry",
   "H_RECOVERY_S": "REPLACE_ME_seconds",
   "UNKNOWN_MAX_SHARE": "REPLACE_ME_fraction",
   "OVERSIZED_KEY_ROWS": "REPLACE_ME_integer",
   "WRITE_ENABLED": false,
   "OUTPUT_SCHEMA": "REPLACE_ME_catalog.schema",
   "SENSITIVE_COLUMNS": [],
-  "_comment_SENSITIVE_COLUMNS": "Optional: extra columns never written. CARD_NUMBER and ACCOUNT_NUMBER are always excluded."
+  "_comment_SENSITIVE_COLUMNS": "Optional: extra columns never written. CARD_NUMBER and ACCOUNT_NUMBER are always excluded.",
+  "KEY_HASH_SECRET_SCOPE": null,
+  "KEY_HASH_SECRET_KEY": null,
+  "_comment_KEY_HASH": "Optional: Databricks secret scope and key for a keyed match_key hash (HMAC-SHA256). If the scope is null, match_key is an unkeyed SHA-256 and the run logs a warning."
 }

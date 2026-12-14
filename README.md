@@ -75,7 +75,12 @@ Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also writ
    `CONFIG_PATH` widget, run all.
 3. Critical checks: rows preserved, IDs unique, declines = episodes + merged, no approval inside an episode,
    at most one approval per journey, UNKNOWN share within limit. Any failure → BLOCKED, nothing written.
-4. Status is CERTIFIED only when the clock is validated, holdouts resolved and all checks pass; otherwise
+4. KPIs per month x channel include the strict `eaar` and `eaar_inclusive` (also merges L3-tagged pairs:
+   MIT without a resubmission indicator, CNP across dates with an unvalidated clock), with their gap in
+   `eaar_band_pp`. Match keys above `OVERSIZED_KEY_ROWS` are link-blocked (`oversized_key`) and their row and
+   decline shares reported. `match_key` uses HMAC-SHA256 when `KEY_HASH_SECRET_SCOPE` / `KEY_HASH_SECRET_KEY` name a
+   Databricks secret; otherwise an unkeyed SHA-256 with a logged warning.
+5. Status is CERTIFIED only when the clock is validated, holdouts resolved and all checks pass; otherwise
    DIAGNOSTIC. Tables are written only when `WRITE_ENABLED` is true (Delta, replaceWhere on `run_id`).
 
 Unit tests for the state machine and config checks: `python -m pytest tests`. Raw `CARD_NUMBER` and
@@ -91,4 +96,4 @@ Unit tests for the state machine and config checks: `python -m pytest tests`. Ra
 - `auth_retry/state_machine.py`: per-key linking state machine (pure Python)
 - `auth_retry/config.py`: config validation, run identity, lossless-decimal and output-column guards
 - `tests/test_state_machine.py`: 22 scenario tests
-- `tests/test_review_fixes.py`: tests for the phase2-review fixes
+- `tests/test_review_fixes.py`, `tests/test_review2.py`: tests for the review fixes

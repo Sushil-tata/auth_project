@@ -18,6 +18,7 @@ LIM = make_limits({
     "MIT": {"W_GAP_S": 3 * 86400, "W_SPAN_S": 7 * 86400, "N_MAX": 5},
 })
 T0 = datetime(2025, 8, 15, 10, 0, 0)
+CYCLE = 25 * 86400   # MIT billing-cycle gap: TEST value only
 
 
 def seq(spec, channel):
@@ -30,7 +31,8 @@ def seq(spec, channel):
 
 
 def run(rows, solution="B", mit_ind=False):
-    return link_key(rows, LIM, solution=solution, clock_validated=True, mit_resubmission_indicator=mit_ind)
+    return link_key(rows, LIM, solution=solution, clock_validated=True, mit_resubmission_indicator=mit_ind,
+                    mit_cycle_min_gap_s=CYCLE)
 
 
 # ---- Fix 1: MIT never links at L2 without a resubmission indicator, same date included (brief 15.7) ----
@@ -122,7 +124,8 @@ def good_config():
         "REPORT_DATE_COL": "D", "CLOCK_VALIDATED": False, "CLOCK_REALTIME_SQL": "true",
         "OUTCOME_CASE_SQL": "'UNKNOWN'", "LIFECYCLE_CASE_SQL": "'OPEN'", "CHANNEL_CASE_SQL": "'CP'",
         "MERCHANT_KEY_SQL": "m", "HOLDOUT_SQL": "NULL", "NSF_SQL": "false", "NO_LINK_MCC": [],
-        "NO_LINK_CHANNELS": [], "WINDOWS": _windows(), "MIT_RESUBMISSION_INDICATOR": False, "H_RECOVERY_S": 60,
+        "NO_LINK_CHANNELS": [], "WINDOWS": _windows(), "MIT_RESUBMISSION_INDICATOR": False,
+        "MIT_CYCLE_MIN_GAP_S": 25 * 86400, "H_RECOVERY_S": 60,
         "UNKNOWN_MAX_SHARE": 0.01, "OVERSIZED_KEY_ROWS": 100, "HOLDOUTS_RESOLVED": False, "WRITE_ENABLED": False,
         "OUTPUT_SCHEMA": "cat.sch",
     }
