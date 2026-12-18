@@ -170,10 +170,29 @@ g1 = g1.withColumn("link_block_reason", F.coalesce(
     "link_block_reason",
     F.when(F.col("_key").isNotNull(), F.expr(AC.case_sql(AC.oversized_rule(CFG["OVERSIZED_KEY_ROWS"]))))))
 g1 = g1.withColumn("match_key", F.when(F.col("link_block_reason").isNull(), F.col("_key"))).drop("_key")
-try:
-    g1 = g1.persist()
-except Exception as _e:
-    print("persist not available:", type(_e).__name__)
+# Materialise expensive intermediate results ONCE. Without this, every count / check / display below re-runs the
+# whole pipeline from the source table, including the Python state machine (observed: >23 h on 12M rows).
+# SCRATCH_SCHEMA (optional, recommended on shared/serverless clusters): a schema you can write to; results are
+# written as Delta tables auth_tmp_<name> (overwritten each run) and read back. Otherwise Spark caching is used.
+_SCRATCH = CFG.get("SCRATCH_SCHEMA")
+
+def _materialize(df, name):
+    if _SCRATCH:
+        _t = f"{_SCRATCH}.auth_tmp_{name}"
+        df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(_t)
+        out = spark.table(_t)
+        print(f"materialised {name}: {out.count():,} rows -> {_t}")
+        return out
+    try:
+        from pyspark import StorageLevel
+        out = df.persist(StorageLevel.MEMORY_AND_DISK)
+        print(f"materialised {name}: {out.count():,} rows (cached)")
+        return out
+    except Exception as _e:
+        raise RuntimeError(f"STOP: cannot cache {name} on this cluster ({type(_e).__name__}). Set SCRATCH_SCHEMA in "
+                           "the config to a schema you can write to; otherwise the run recomputes everything many times.")
+
+g1 = _materialize(g1, "g1")
 
 _voc = g1.groupBy("decision_outcome", "channel_class", "lifecycle_state").count().toPandas()
 _bad = _voc[~_voc.decision_outcome.isin(OUTCOMES) | ~_voc.channel_class.isin(CHANNELS) | ~_voc.lifecycle_state.isin(LIFECYCLES)]
@@ -211,6 +230,7 @@ def _run_key(pdf):
 linkable = g1.where(F.col("match_key").isNotNull()).select(
     "match_key", "attempt_id", "sort_id", "event_ts", "event_date", "decision_outcome", "channel_class")
 episodes = linkable.groupBy("match_key").applyInPandas(_run_key, schema=_sm_schema)
+episodes = _materialize(episodes, "episodes")
 
 # COMMAND ----------
 
@@ -258,6 +278,7 @@ attempts = (g1.join(episodes.drop("l3_tag"), "attempt_id", "left")
             .withColumn("in_scope", F.col("report_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
                                                                   F.lit(CFG["SCOPE_END"]).cast("date")))
             .withColumn("run_id", F.lit(RUN_ID)))
+attempts = _materialize(attempts, "attempts")
 
 episode_tbl = (attempts.where(F.col("decline_episode_id").isNotNull())
     .groupBy("decline_episode_id", "journey_id")
@@ -394,6 +415,16 @@ display(kpi.orderBy("month", "channel_class"))
 display(reconciliation.orderBy(F.desc("rows")))
 display(outcome_coverage)
 display(dq)
+
+# Optional: aggregates-only text summary to download and share (no card or account data in these four tables)
+if CFG.get("OUTPUT_TXT_PATH"):
+    _parts = [f"=== Phase 2 output | run_id={RUN_ID} | status={PUBLICATION_STATUS} | solution={CFG['SOLUTION']} ==="]
+    for _n, _d in [("KPI", kpi.orderBy("month", "channel_class")), ("RECONCILIATION", reconciliation),
+                   ("OUTCOME_COVERAGE", outcome_coverage), ("CHECKS", dq)]:
+        _parts.append(f"\n### {_n}\n" + _d.toPandas().to_csv(index=False))
+    with open(CFG["OUTPUT_TXT_PATH"], "w") as _fh:
+        _fh.write("\n".join(_parts))
+    print("summary written to", CFG["OUTPUT_TXT_PATH"])
 
 def _write(df, name):
     full = f"{CFG['OUTPUT_SCHEMA']}.{name}"
