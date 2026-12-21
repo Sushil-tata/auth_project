@@ -21,11 +21,12 @@
 # MAGIC | 6 | Attempt, episode and journey tables |
 # MAGIC | 7 | KPIs and reconciliation |
 # MAGIC | 8 | Checks, publication status, output |
+# MAGIC | 9 | Headline (plain metric names), merchant-category diagnostic, optional spot-check sample, summaries |
 
 # COMMAND ----------
 
 # =========================== 1. CONFIG AND RUN IDENTITY ===========================
-ENGINE_VERSION = "phase2-v1.1"   # bump on every notebook logic change: run_id hashes it, not the notebook text
+ENGINE_VERSION = "phase2-v1.2"   # bump on every notebook logic change: run_id hashes it, not the notebook text
 
 import json, os, sys
 import pandas as pd
@@ -43,6 +44,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.getcwd(), ".."))
 sys.path.insert(0, _REPO_ROOT)
 import auth_retry.state_machine as SM
 import auth_retry.config as AC
+import auth_retry.reporting as AR
 try:
     from pyspark import cloudpickle as _cp
     _cp.register_pickle_by_value(SM)
@@ -454,15 +456,98 @@ display(reconciliation.orderBy(F.desc("rows")))
 display(outcome_coverage)
 display(dq)
 
-# Optional: aggregates-only text summary to download and share (no card or account data in these four tables)
+# COMMAND ----------
+
+# =========================== 9. HEADLINE, MERCHANT DIAGNOSTIC, SPOT-CHECK SAMPLE ===========================
+# Headline in plain names (see auth_retry/reporting.py): decision-level rates (retries collapsed) and purchase-level
+# rates (journeys), strict and scenario, recomputed from summed counts.
+headline_rows = AR.headline(kpi.toPandas().to_dict("records"))
+headline_pdf = pd.DataFrame(headline_rows)
+display(spark.createDataFrame(headline_pdf.astype(object).where(headline_pdf.notna(), None)))
+
+# Merchant-category over-merging diagnostic: where identical APPROVED purchases often repeat within the channel's
+# gap limit, merged declines at that merchant category may be separate purchases rather than retries.
+_gapmap = F.create_map(*[x for ch, lim in LIMITS.items() for x in (F.lit(ch), F.lit(float(lim.w_gap_s)))])
+_mk = W.partitionBy("match_key").orderBy("event_ts", "sort_id")
+_mm = (a.where(F.col("match_key").isNotNull())
+       .withColumn("_prev_out", F.lag("decision_outcome").over(_mk))
+       .withColumn("_prev_ts", F.lag("event_ts").over(_mk))
+       .withColumn("_rep_appr", F.coalesce(_is_app & F.col("_prev_out").isin("APPROVED", "PARTIAL_APPROVED")
+                                           & (secs("event_ts", "_prev_ts") <= _gapmap[F.col("channel_class")]),
+                                           F.lit(False))))
+_mcc_col = F.col("MERCHANT_CATEGORY_CODE") if "MERCHANT_CATEGORY_CODE" in a.columns else F.lit(None)
+_aggs = [F.sum(_is_dec.cast("int")).alias("declines"),
+         F.sum(F.col("duplicate_decline_flag").cast("int")).alias("merged_declines"),
+         F.sum(_is_app.cast("int")).alias("approvals"), F.sum(F.col("_rep_appr").cast("int")).alias("repeat_approvals")]
+_chan_base = (_mm.groupBy("channel_class").agg(*_aggs)
+              .select("channel_class", (F.col("repeat_approvals") / F.col("approvals")).alias("channel_repeat_share")))
+merchant_diag = (_mm.groupBy("channel_class", _mcc_col.alias("mcc")).agg(*_aggs)
+                 .join(_chan_base, "channel_class", "left")
+                 .withColumn("merge_share", _div("merged_declines", "declines"))
+                 .withColumn("repeat_approval_share", _div("repeat_approvals", "approvals"))
+                 .withColumn("flag", F.when((F.col("merged_declines") >= 100)
+                                            & (F.col("repeat_approval_share") > 3 * F.col("channel_repeat_share")),
+                                            F.lit("REVIEW: identical approved purchases common"))))
+merchant_diag_top = merchant_diag.where(F.col("merged_declines") > 0).orderBy(F.desc("merged_declines")).limit(60)
+display(merchant_diag_top)
+
+# Spot-check sample (optional, INTERNAL ONLY: contains merchant names, card last 4 digits and timestamps).
+# Stratified pairs (attempt + the attempt before it on the same match key) for human review of linking decisions.
+if CFG.get("SPOTCHECK_PATH"):
+    _sp = os.path.abspath(CFG["SPOTCHECK_PATH"])
+    _require(not _sp.startswith(_REPO_ROOT + os.sep), "SPOTCHECK_PATH must be outside the Git folder")
+    _sizes = CFG.get("SPOTCHECK_SIZES") or {"CP_linked": 50, "CNP_ECOM_linked": 60, "CNP_MOTO_linked": 30,
+                                            "mit_scenario_linked": 90, "cross_date_scenario_linked": 20,
+                                            "near_boundary_linked": 25, "near_miss_not_linked": 25}
+    _lim = _gapmap[F.col("channel_class")]
+    _cand = (attempts.where("in_scope AND exclusion_reason IS NULL AND prev_attempt_id IS NOT NULL")
+             .withColumn("stratum",
+                 F.when((F.col("link_reason") == "GAP_EXCEEDED") & (F.col("gap_s") <= 2 * _lim), "near_miss_not_linked")
+                  .when((F.col("link_tier") == "L2") & (F.col("gap_s") > 0.5 * _lim), "near_boundary_linked")
+                  .when(F.col("link_tier") == "L2", F.concat(F.col("channel_class"), F.lit("_linked")))
+                  .when((F.col("incl_link_tier") == "L3") & (F.col("channel_class") == "MIT"), "mit_scenario_linked")
+                  .when(F.col("incl_link_tier") == "L3", "cross_date_scenario_linked")))
+    _n = F.create_map(*[x for k, v in _sizes.items() for x in (F.lit(k), F.lit(int(v)))])
+    _pick = (_cand.where(F.col("stratum").isNotNull())
+             .withColumn("_r", F.row_number().over(W.partitionBy("stratum").orderBy(F.sha2(F.concat("attempt_id", F.lit("|spot")), 256))))
+             .where(F.col("_r") <= F.coalesce(_n[F.col("stratum")], F.lit(0))))
+    _c = lambda n: F.col(n) if n in attempts.columns else F.lit(None).cast("string")
+    _prev = attempts.select(F.col("attempt_id").alias("prev_attempt_id"), F.col("event_ts").alias("prev_time"),
+                            F.col("decision_outcome").alias("prev_outcome"), _c("RESPONSE_CODE").alias("prev_response"),
+                            F.col("SOURCE_CURRENCY_AMOUNT_dec").alias("prev_amount"))
+    spot = (_pick.join(_prev, "prev_attempt_id", "left")
+            .select("stratum", F.col("_r").alias("pair_no"), "channel_class",
+                    F.substring(_c("CARD_NUMBER"), -4, 4).alias("card_last4"),
+                    _c("CARD_ACCEPTOR_NAMELOCATION").alias("merchant_name"), _c("MERCHANT_ID").alias("merchant_id"),
+                    _c("MERCHANT_CATEGORY_CODE").alias("mcc"), F.col("SOURCE_CURRENCY_AMOUNT_dec").alias("amount"),
+                    "prev_amount", _c("SOURCE_CURRENCY").alias("currency"),
+                    "prev_time", "prev_outcome", "prev_response",
+                    F.col("event_ts").alias("time"), F.col("decision_outcome").alias("outcome"),
+                    _c("RESPONSE_CODE").alias("response"), F.round(F.col("gap_s") / 60, 1).alias("gap_minutes"),
+                    "link_tier", "incl_link_tier", "link_reason", "prev_attempt_id", "attempt_id",
+                    F.lit("").alias("reviewer_label (retry / likely_retry / separate_purchase / unclear)"),
+                    F.lit("").alias("reviewer_note"))
+            .orderBy("stratum", "pair_no"))
+    spot.toPandas().to_csv(_sp, index=False)
+    print(f"spot-check sample written to {_sp} - INTERNAL ONLY (merchant names, card last 4 digits); do not share outside your organisation")
+
+# Aggregates-only text summary to download and share (no card or account data in these tables)
 if CFG.get("OUTPUT_TXT_PATH"):
-    _parts = [f"=== Phase 2 output | run_id={RUN_ID} | status={PUBLICATION_STATUS} | solution={CFG['SOLUTION']} ==="]
-    for _n, _d in [("KPI", kpi.orderBy("month", "channel_class")), ("RECONCILIATION", reconciliation),
-                   ("OUTCOME_COVERAGE", outcome_coverage), ("CHECKS", dq)]:
-        _parts.append(f"\n### {_n}\n" + _d.toPandas().to_csv(index=False))
+    _parts = [f"=== Phase 2 output | run_id={RUN_ID} | engine={ENGINE_VERSION} | status={PUBLICATION_STATUS} | "
+              f"solution={CFG['SOLUTION']} | scope={CFG['SCOPE_START']}..{CFG['SCOPE_END']} ==="]
+    for _n, _d in [("HEADLINE", headline_pdf), ("KPI", kpi.orderBy("month", "channel_class").toPandas()),
+                   ("MERCHANT_DIAGNOSTIC_TOP60", merchant_diag_top.toPandas()),
+                   ("RECONCILIATION", reconciliation.toPandas()), ("OUTCOME_COVERAGE", outcome_coverage.toPandas()),
+                   ("CHECKS", dq.toPandas())]:
+        _parts.append(f"\n### {_n}\n" + _d.to_csv(index=False))
     with open(CFG["OUTPUT_TXT_PATH"], "w") as _fh:
         _fh.write("\n".join(_parts))
-    print("summary written to", CFG["OUTPUT_TXT_PATH"])
+    _jp = os.path.splitext(CFG["OUTPUT_TXT_PATH"])[0] + ".json"
+    with open(_jp, "w") as _fh:
+        json.dump({"run_id": RUN_ID, "engine": ENGINE_VERSION, "status": PUBLICATION_STATUS,
+                   "solution": CFG["SOLUTION"], "scope": [CFG["SCOPE_START"], CFG["SCOPE_END"]],
+                   "windows": CFG["WINDOWS"], "headline": headline_rows}, _fh, indent=2, default=str)
+    print("summary written to", CFG["OUTPUT_TXT_PATH"], "and", _jp)
 
 def _write(df, name):
     full = f"{CFG['OUTPUT_SCHEMA']}.{name}"
@@ -490,3 +575,9 @@ if CFG["WRITE_ENABLED"]:
     print("written to", CFG["OUTPUT_SCHEMA"])
 else:
     print("WRITE_ENABLED is false: nothing written.")
+
+# Free cluster memory when this notebook is run by a driver (e.g. phase3_sensitivity) many times in a row
+if CFG.get("RELEASE_CACHE_AT_END"):
+    for _d in (attempts, episodes, g1):
+        _d.unpersist()
+    print("cache released")

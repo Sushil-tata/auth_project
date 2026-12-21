@@ -86,6 +86,31 @@ Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also writ
 Unit tests for the state machine and config checks: `python -m pytest tests`. Raw `CARD_NUMBER` and
 `ACCOUNT_NUMBER` are never written (plus any `SENSITIVE_COLUMNS` named in the config).
 
+## Metrics (plain names, as in every HEADLINE table)
+
+| Name | Meaning |
+|---|---|
+| `gross_approval_rate` | approvals / (approvals + every decline) |
+| `decision_rate_strict` | approvals / (approvals + decline episodes): retries collapsed, strict rules (headline) |
+| `decision_rate_scenario` | same, also merging tagged recurring and cross-date pairs: a scenario, not a validated upper bound |
+| `purchase_first_try_rate` | purchase journeys approved at the first attempt / all journeys |
+| `purchase_eventual_strict` / `_scenario` | journeys eventually approved / journeys with full follow-up |
+| `nsf_same_card_recovery_7d_strict` / `_scenario` | NSF-first journeys later approved on the same card within the horizon. Same-card authorization recovery only, not customer-level recovery or repayment capacity |
+| `retry_share_of_declines_strict` / `_scenario` | 1 - decline episodes / declines |
+
+Each Phase 2 run also lists merchant categories where identical approved purchases often repeat within the gap
+limit (`MERCHANT_DIAGNOSTIC_TOP60`, flag `REVIEW`): merged declines there may be separate purchases.
+
+## Phase 3: sensitivity, out-of-time and spot-check
+
+* `notebooks/phase3_sensitivity.py` runs the engine once per variant (one-at-a-time window changes and an
+  out-of-time period) and writes `sensitivity/sensitivity_summary.txt` next to the base config. Run it as a job;
+  widgets: `BASE_CONFIG_PATH`, `RUN_SET` (`windows`, `oot`, `all` or variant names), `OOT_START`, `OOT_END`,
+  `MAX_PARALLEL`, `TIMEOUT_MIN`. Finished runs are reused on a restart.
+* Spot-check: set `SPOTCHECK_PATH` in the config (outside the Git folder) and run the engine once. The CSV holds a
+  stratified sample of linked, scenario-linked, near-boundary and near-miss pairs with a reviewer column.
+  Internal only.
+
 ## Files
 
 - `notebooks/phase1_diagnostics.py`: Phase 1 diagnostics D0–D7
@@ -95,5 +120,7 @@ Unit tests for the state machine and config checks: `python -m pytest tests`. Ra
 - `notebooks/phase2_engine.py`: Phase 2 consolidation engine and KPIs
 - `auth_retry/state_machine.py`: per-key linking state machine (pure Python)
 - `auth_retry/config.py`: config validation, run identity, lossless-decimal and output-column guards
-- `tests/test_state_machine.py`: 22 scenario tests
+- `notebooks/phase3_sensitivity.py`: sensitivity and out-of-time driver
+- `auth_retry/reporting.py`: headline metrics, sensitivity variants, out-of-time scope
+- `tests/`: state-machine scenarios, config checks, reporting
 - `tests/test_review_fixes.py`, `tests/test_review2.py`: tests for the review fixes

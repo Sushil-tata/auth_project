@@ -71,5 +71,9 @@
   "SCRATCH_SCHEMA": null,
   "_comment_SCRATCH_SCHEMA": "Optional: schema you can write to. Intermediate results are stored there once (auth_tmp_*). Strongly recommended on shared or serverless clusters.",
   "OUTPUT_TXT_PATH": null,
-  "_comment_OUTPUT_TXT_PATH": "Optional: /Workspace/... file for an aggregates-only text summary of the KPI, reconciliation, coverage and check tables."
+  "_comment_OUTPUT_TXT_PATH": "Optional: /Workspace/... file for an aggregates-only text summary of the KPI, reconciliation, coverage and check tables.",
+  "SPOTCHECK_PATH": null,
+  "_comment_SPOTCHECK_PATH": "Optional: /Workspace/... CSV (outside the Git folder) with a stratified sample of ~300 linked / near-miss pairs for manual review. INTERNAL ONLY: contains merchant names and card last 4 digits.",
+  "SPOTCHECK_SIZES": null,
+  "_comment_SPOTCHECK_SIZES": "Optional: pairs per stratum, e.g. {\"CP_linked\": 50, \"CNP_ECOM_linked\": 60, \"CNP_MOTO_linked\": 30, \"mit_scenario_linked\": 90, \"cross_date_scenario_linked\": 20, \"near_boundary_linked\": 25, \"near_miss_not_linked\": 25}"
 }
