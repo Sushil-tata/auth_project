@@ -26,7 +26,7 @@
 # COMMAND ----------
 
 # =========================== 1. CONFIG AND RUN IDENTITY ===========================
-ENGINE_VERSION = "phase2-v1.2"   # bump on every notebook logic change: run_id hashes it, not the notebook text
+ENGINE_VERSION = "phase2-v1.3"   # bump on every notebook logic change: run_id hashes it, not the notebook text
 
 import json, os, sys
 import pandas as pd
@@ -448,8 +448,13 @@ print(f"\nPUBLICATION STATUS: {PUBLICATION_STATUS} {('- ' + '; '.join(_reasons))
 kpi = (kpi.withColumn("publication_status", F.lit(PUBLICATION_STATUS))
           .withColumn("publication_status_applies_to", F.lit("eaar (strict); eaar_inclusive is sensitivity only")))
 dq = spark.createDataFrame(checks, "check STRING, status STRING, level STRING, detail STRING").withColumn("run_id", F.lit(RUN_ID))
-run_log = spark.createDataFrame([(RUN_ID, ENGINE_VERSION, _cfg_json, PUBLICATION_STATUS)],
-                                "run_id STRING, engine_version STRING, config_json STRING, publication_status STRING")
+def _run_log(completed):
+    # completed=False is written before the tables, True only after every table is written: a run whose log row
+    # still says False was interrupted (e.g. the cluster died) and its rows must not be used. Rerun to complete it.
+    return spark.createDataFrame([(RUN_ID, ENGINE_VERSION, _cfg_json, PUBLICATION_STATUS, completed)],
+                                 "run_id STRING, engine_version STRING, config_json STRING, "
+                                 "publication_status STRING, completed BOOLEAN")
+run_log = _run_log(False)
 
 display(kpi.orderBy("month", "channel_class"))
 display(reconciliation.orderBy(F.desc("rows")))
@@ -572,7 +577,8 @@ if CFG["WRITE_ENABLED"]:
                      ("auth_kpi_monthly", kpi), ("auth_reconciliation", reconciliation),
                      ("auth_outcome_coverage", outcome_coverage)]:
         _write(df, name)
-    print("written to", CFG["OUTPUT_SCHEMA"])
+    _write(_run_log(True), "auth_run_log")     # completion marker: written last
+    print("written to", CFG["OUTPUT_SCHEMA"], "| run", RUN_ID, "marked completed")
 else:
     print("WRITE_ENABLED is false: nothing written.")
 

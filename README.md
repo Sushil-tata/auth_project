@@ -86,6 +86,12 @@ Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also writ
 Unit tests for the state machine and config checks: `python -m pytest tests`. Raw `CARD_NUMBER` and
 `ACCOUNT_NUMBER` are never written (plus any `SENSITIVE_COLUMNS` named in the config).
 
+## Interrupted runs
+
+`auth_run_log.completed` is false until every output table is written. A run with `completed = false` was
+interrupted: do not use its rows. Rerun the same config: the same `run_id` replaces that run's rows. If the source
+table changed in between (new `run_id`), delete the old run's rows with `DELETE FROM <table> WHERE run_id = '<old>'`.
+
 ## Metrics (plain names, as in every HEADLINE table)
 
 | Name | Meaning |
