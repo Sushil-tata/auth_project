@@ -183,14 +183,15 @@ def _materialize(df, name):
         out = spark.table(_t)
         print(f"materialised {name}: {out.count():,} rows -> {_t}")
         return out
+    from pyspark import StorageLevel
     try:
-        from pyspark import StorageLevel
         out = df.persist(StorageLevel.MEMORY_AND_DISK)
-        print(f"materialised {name}: {out.count():,} rows (cached)")
-        return out
-    except Exception as _e:
-        raise RuntimeError(f"STOP: cannot cache {name} on this cluster ({type(_e).__name__}). Set SCRATCH_SCHEMA in "
-                           "the config to a schema you can write to; otherwise the run recomputes everything many times.")
+    except Exception as _e:   # the cluster refuses caching itself (e.g. some serverless / shared modes)
+        raise RuntimeError(f"STOP: cannot cache {name} on this cluster ({type(_e).__name__}: {str(_e)[:300]}). "
+                           "Set SCRATCH_SCHEMA in the config to a schema you can write to.") from _e
+    n = out.count()           # a failure here is a computation error, not a caching problem: let it surface as is
+    print(f"materialised {name}: {n:,} rows (cached)")
+    return out
 
 g1 = _materialize(g1, "g1")
 
