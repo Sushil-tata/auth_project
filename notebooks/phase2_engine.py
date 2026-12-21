@@ -292,6 +292,7 @@ attempts = (g1.join(episodes.drop("l3_tag"), "attempt_id", "left")
                         F.when(_elig & _is_dec, F.coalesce("incl_adjusted_decline_count", F.lit(1))).otherwise(0))
             .withColumn("incl_duplicate_decline_flag", F.coalesce("incl_duplicate_decline_flag", F.lit(False)))
             .withColumn("incl_link_tier", F.when(_elig, F.coalesce("incl_link_tier", F.lit("L4"))))
+            .withColumn("incl_journey_id", F.when(_elig, F.coalesce("incl_journey_id", "journey_id")))
             .withColumn("in_scope", F.col("report_date").between(F.lit(CFG["SCOPE_START"]).cast("date"),
                                                                   F.lit(CFG["SCOPE_END"]).cast("date")))
             .withColumn("run_id", F.lit(RUN_ID)))
@@ -350,8 +351,22 @@ _jr = j.groupBy(F.col("report_month").alias("month"), "channel_class").agg(
     F.sum((F.col("first_is_nsf") & F.col("horizon_observed")).cast("int")).alias("J_nsf_obs"),
     F.sum(F.when(F.col("first_is_nsf") & F.col("horizon_observed"), F.col("eventually_approved")).otherwise(0)).alias("J_nsf_recovered"),
     F.sum(F.when(F.col("first_outcome") == "DECLINED", F.col("first_billing_amount"))).alias("declined_opportunity_billing_amt"))
+# Inclusive journeys (sensitivity only): journeys formed when L3-tagged pairs are also merged. Needed because MIT
+# never links in the strict run, so strict NSF recovery for MIT is 0 by construction, not by behaviour.
+_ji = (attempts.where(F.col("incl_journey_id").isNotNull()).groupBy("incl_journey_id")
+       .agg(F.min("event_ts").alias("_start"), F.min_by("report_date", "event_ts").alias("_rd"),
+            F.min_by("is_nsf", "event_ts").alias("_nsf"), F.max("approval_count").alias("_appr"),
+            F.first("channel_class").alias("channel_class"))
+       .withColumn("_obs", (F.lit(_data_end).cast("timestamp").cast("long") - F.col("_start").cast("long"))
+                   >= CFG["H_RECOVERY_S"])
+       .where(F.col("_rd").between(F.lit(CFG["SCOPE_START"]).cast("date"), F.lit(CFG["SCOPE_END"]).cast("date")))
+       .groupBy(F.date_trunc("month", "_rd").alias("month"), "channel_class")
+       .agg(F.count("*").alias("J_incl"), F.sum(F.col("_obs").cast("int")).alias("J_obs_incl"),
+            F.sum(F.when(F.col("_obs"), F.col("_appr")).otherwise(0)).alias("J_obs_approved_incl"),
+            F.sum((F.col("_nsf") & F.col("_obs")).cast("int")).alias("J_nsf_obs_incl"),
+            F.sum(F.when(F.col("_nsf") & F.col("_obs"), F.col("_appr")).otherwise(0)).alias("J_nsf_recovered_incl")))
 _div = lambda n, d: F.when(F.col(d) > 0, F.col(n) / F.col(d))
-kpi = (_att.join(_jr, ["month", "channel_class"], "full")
+kpi = (_att.join(_jr, ["month", "channel_class"], "full").join(_ji, ["month", "channel_class"], "full")
        .withColumn("gross_approval_rate", F.col("A") / (F.col("A") + F.col("D_gross")))
        .withColumn("eaar", F.col("A") / (F.col("A") + F.col("E")))
        # sensitivity only: also merges L3-tagged pairs; publication_status applies to the strict eaar
@@ -362,6 +377,8 @@ kpi = (_att.join(_jr, ["month", "channel_class"], "full")
        .withColumn("first_attempt_journey_rate", _div("J_first_approved", "J"))
        .withColumn("eventual_journey_success", _div("J_obs_approved", "J_obs"))
        .withColumn("nsf_recovery_rate", _div("J_nsf_recovered", "J_nsf_obs"))
+       .withColumn("eventual_journey_success_inclusive", _div("J_obs_approved_incl", "J_obs_incl"))
+       .withColumn("nsf_recovery_rate_inclusive", _div("J_nsf_recovered_incl", "J_nsf_obs_incl"))
        .withColumn("run_id", F.lit(RUN_ID)).withColumn("solution", F.lit(_SOL)))
 
 # Outcome-mapping coverage (brief 15.3): every row, by mapped outcome
@@ -396,6 +413,8 @@ check("no episode contains an approval",
       attempts.where(F.col("decline_episode_id").isNotNull() & (F.col("approval_count") == 1)).limit(1).count() == 0, "CRITICAL")
 check("at most one approval per journey",
       attempts.groupBy("journey_id").agg(F.sum("approval_count").alias("x")).where("x > 1").limit(1).count() == 0, "CRITICAL")
+check("inclusive: at most one approval per journey",
+      attempts.groupBy("incl_journey_id").agg(F.sum("approval_count").alias("x")).where("x > 1").limit(1).count() == 0, "CRITICAL")
 _unk = attempts.where("exclusion_reason = 'unknown_outcome'").count() / max(n_att, 1)
 check(f"UNKNOWN outcome share <= {CFG['UNKNOWN_MAX_SHARE']:.2%}", _unk <= CFG["UNKNOWN_MAX_SHARE"], "CRITICAL", f"{_unk:.4%}")
 _info = attempts.agg(
