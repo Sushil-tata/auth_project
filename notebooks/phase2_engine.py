@@ -25,7 +25,7 @@
 # COMMAND ----------
 
 # =========================== 1. CONFIG AND RUN IDENTITY ===========================
-ENGINE_VERSION = "phase2-v1.0"
+ENGINE_VERSION = "phase2-v1.1"   # bump on every notebook logic change: run_id hashes it, not the notebook text
 
 import json, os, sys
 import pandas as pd
