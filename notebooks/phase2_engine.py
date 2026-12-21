@@ -184,6 +184,7 @@ def _materialize(df, name):
         print(f"materialised {name}: {out.count():,} rows -> {_t}")
         return out
     from pyspark import StorageLevel
+    df.unpersist()            # drop a stale (e.g. cancelled) cache entry for the same plan from an earlier run
     try:
         out = df.persist(StorageLevel.MEMORY_AND_DISK)
     except Exception as _e:   # the cluster refuses caching itself (e.g. some serverless / shared modes)
