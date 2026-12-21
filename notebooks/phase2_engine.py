@@ -217,19 +217,36 @@ _SOL, _CV, _MIT = CFG["SOLUTION"], CFG["CLOCK_VALIDATED"], CFG["MIT_RESUBMISSION
 _MCG = CFG["MIT_CYCLE_MIN_GAP_S"]
 _LIM = LIMITS
 
-def _run_key(pdf):
-    rows = [dict(attempt_id=r.attempt_id, sort_id=r.sort_id, event_ts=r.event_ts, event_date=r.event_date,
-                 outcome=r.decision_outcome, channel=r.channel_class) for r in pdf.itertuples(index=False)]
-    kw = dict(solution=_SOL, clock_validated=_CV, mit_resubmission_indicator=_MIT, mit_cycle_min_gap_s=_MCG)
-    strict = pd.DataFrame(SM.link_key(rows, _LIM, **kw), columns=SM.OUTPUT_FIELDS)
-    # sensitivity variant: also merges the pairs the strict run only tags as L3 (never the headline)
-    incl = pd.DataFrame(SM.link_key(rows, _LIM, inclusive=True, **kw), columns=SM.OUTPUT_FIELDS)
-    incl = incl[["attempt_id"] + _INCL_FIELDS].rename(columns={f: "incl_" + f for f in _INCL_FIELDS})
-    return strict.merge(incl, on="attempt_id", how="left", validate="one_to_one")
+# Performance: one Spark group per match key made the per-group overhead dominate (millions of tiny keys,
+# observed >3 h). Keys are therefore hashed into a fixed number of buckets; each bucket is ONE pandas call that
+# loops over its keys in plain Python. Results are identical: every key is still processed independently.
+_N_BUCKETS = int(CFG.get("STATE_MACHINE_BUCKETS") or 2000)
+_IN_COLS = ["attempt_id", "sort_id", "event_ts", "event_date", "decision_outcome", "channel_class"]
 
-linkable = g1.where(F.col("match_key").isNotNull()).select(
-    "match_key", "attempt_id", "sort_id", "event_ts", "event_date", "decision_outcome", "channel_class")
-episodes = linkable.groupBy("match_key").applyInPandas(_run_key, schema=_sm_schema)
+def _run_bucket(pdf):
+    kw = dict(solution=_SOL, clock_validated=_CV, mit_resubmission_indicator=_MIT, mit_cycle_min_gap_s=_MCG)
+    strict_rows, incl_rows = [], []
+    pdf = pdf.sort_values("match_key", kind="stable")
+    keys = pdf["match_key"].to_numpy()
+    recs = pdf[_IN_COLS].to_dict("records")
+    starts = [0] + [i for i in range(1, len(keys)) if keys[i] != keys[i - 1]] + [len(keys)]
+    for a, b in zip(starts[:-1], starts[1:]):
+        rows = [dict(attempt_id=r["attempt_id"], sort_id=r["sort_id"], event_ts=r["event_ts"],
+                     event_date=r["event_date"], outcome=r["decision_outcome"], channel=r["channel_class"])
+                for r in recs[a:b]]
+        strict_rows.extend(SM.link_key(rows, _LIM, **kw))
+        # sensitivity variant: also merges the pairs the strict run only tags as L3 (never the headline)
+        incl_rows.extend(SM.link_key(rows, _LIM, inclusive=True, **kw))
+    strict = pd.DataFrame(strict_rows, columns=SM.OUTPUT_FIELDS)
+    incl = pd.DataFrame(incl_rows, columns=SM.OUTPUT_FIELDS)
+    incl = incl[["attempt_id"] + _INCL_FIELDS].rename(columns={f: "incl_" + f for f in _INCL_FIELDS})
+    out = strict.merge(incl, on="attempt_id", how="left", validate="one_to_one")
+    return out[[f.name for f in _sm_schema.fields]]
+
+linkable = (g1.where(F.col("match_key").isNotNull())
+            .select("match_key", *_IN_COLS)
+            .withColumn("_bucket", F.pmod(F.xxhash64("match_key"), F.lit(_N_BUCKETS))))
+episodes = linkable.groupBy("_bucket").applyInPandas(_run_bucket, schema=_sm_schema)
 episodes = _materialize(episodes, "episodes")
 
 # COMMAND ----------
