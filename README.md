@@ -86,6 +86,19 @@ Run all. The bundle prints at the end and, if `BUNDLE_PATH` is set, is also writ
 Unit tests for the state machine and config checks: `python -m pytest tests`. Raw `CARD_NUMBER` and
 `ACCOUNT_NUMBER` are never written (plus any `SENSITIVE_COLUMNS` named in the config).
 
+## Monthly production run
+
+`notebooks/monthly_run.py` runs the frozen method with no manual edits. Schedule it as a job on the **10th of each
+month** with one parameter, `TEMPLATE_CONFIG_PATH` (the frozen certification config, outside the Git folder).
+
+* It picks the previous complete month and the latest snapshot, checks the snapshot holds the month plus 8 days of
+  follow-up and exists in every table the scope filter reads, writes the month's config (reports only the month;
+  loads 15 days before and 8 after), recounts `EXPECTED_ROWS`, runs the engine and checks status and completion.
+* Backfill: `MONTHS` = `2025-09..2025-12` or a list. Reruns are safe (same `run_id`, rows replaced).
+* `monthly/monthly_history.csv` keeps one line of headline figures per month.
+* The job fails (and emails, if notifications are on) when a check fails or the status is not CERTIFIED;
+  `REQUIRE_CERTIFIED = no` for trial runs.
+
 ## Interrupted runs
 
 `auth_run_log.completed` is false until every output table is written. A run with `completed = false` was
@@ -127,6 +140,7 @@ limit (`MERCHANT_DIAGNOSTIC_TOP60`, flag `REVIEW`): merged declines there may be
 - `auth_retry/state_machine.py`: per-key linking state machine (pure Python)
 - `auth_retry/config.py`: config validation, run identity, lossless-decimal and output-column guards
 - `notebooks/phase3_sensitivity.py`: sensitivity and out-of-time driver
+- `notebooks/monthly_run.py`: monthly production run (scheduled job)
 - `auth_retry/reporting.py`: headline metrics, sensitivity variants, out-of-time scope
 - `tests/`: state-machine scenarios, config checks, reporting
 - `tests/test_review_fixes.py`, `tests/test_review2.py`: tests for the review fixes

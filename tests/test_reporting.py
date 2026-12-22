@@ -90,3 +90,59 @@ def test_sensitivity_table_deltas():
     assert len(t) == 2                                               # CP not in default groups
     assert t[1]["decision_rate_strict_delta_pp"] == pytest.approx(-0.5)
     assert t[0]["decision_rate_strict_delta_pp"] == pytest.approx(0.0)
+
+
+# ------------------------------- monthly run -------------------------------
+import datetime as dt
+
+TEMPLATE = dict(BASE, SCOPE_FILTER_SQL=(
+    "DL_DATA_DT = '2026-12-05' AND D BETWEEN DATE'2025-06-01' AND DATE'2025-08-31' AND "
+    "C NOT IN (SELECT X FROM T WHERE S = 'TEST' AND (DL_DATA_DT = '2026-12-05'))"))
+
+
+def test_previous_month_handles_year_boundary():
+    assert R.previous_month(dt.date(2026, 1, 10)) == "2025-12"
+    assert R.previous_month(dt.date(2026, 3, 31)) == "2026-02"
+
+
+def test_month_bounds_leap_year_and_bad_input():
+    assert R.month_bounds("2024-02") == ("2024-02-01", "2024-02-29")
+    assert R.month_bounds("2025-12") == ("2025-12-01", "2025-12-31")
+    with pytest.raises(ValueError):
+        R.month_bounds("2025-9")
+
+
+def test_monthly_config_reports_month_loads_buffer_and_moves_snapshot():
+    c = R.monthly_config(TEMPLATE, "2025-09", "2025-10-20")
+    assert (c["SCOPE_START"], c["SCOPE_END"]) == ("2025-09-01", "2025-09-30")
+    assert "BETWEEN DATE'2025-08-17' AND DATE'2025-10-08'" in c["SCOPE_FILTER_SQL"]   # -15 / +8 days
+    assert c["SCOPE_FILTER_SQL"].count("DL_DATA_DT = '2025-10-20'") == 2               # source + test-card table
+    assert "2026-12-05" not in c["SCOPE_FILTER_SQL"]
+    assert c["EXPECTED_ROWS"] is None
+    assert TEMPLATE["SCOPE_START"] == "2025-06-01"                                      # template untouched
+
+
+def test_monthly_config_refuses_snapshot_too_early():
+    assert R.earliest_run_date("2025-09") == "2025-10-08"
+    with pytest.raises(ValueError, match="too early"):
+        R.monthly_config(TEMPLATE, "2025-09", "2025-10-07")
+    R.monthly_config(TEMPLATE, "2025-09", "2025-10-08")                                 # boundary accepted
+
+
+def test_monthly_config_needs_snapshot_condition():
+    with pytest.raises(ValueError, match="snapshot"):
+        R.monthly_config(dict(BASE), "2025-09", "2025-10-20")
+
+
+def test_parse_months_default_single_list_and_range():
+    today = dt.date(2026, 1, 10)
+    assert R.parse_months("", today) == ["2025-12"]
+    assert R.parse_months("2025-09", today) == ["2025-09"]
+    assert R.parse_months("2025-11, 2025-09", today) == ["2025-09", "2025-11"]
+    assert R.parse_months("2025-11..2026-02", today) == ["2025-11", "2025-12", "2026-01", "2026-02"]
+    with pytest.raises(ValueError):
+        R.parse_months("2025-12..2025-10", today)
+
+
+def test_tables_in_filter_finds_subquery_tables():
+    assert R.tables_in_filter(TEMPLATE["SCOPE_FILTER_SQL"]) == ["T"]

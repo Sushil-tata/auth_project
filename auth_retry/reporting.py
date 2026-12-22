@@ -149,3 +149,93 @@ def sensitivity_table(results: Iterable[Tuple[str, List[dict]]], groups=("ALL", 
                 row[m + "_delta_pp"] = (None if r.get(m) is None or b is None else (r[m] - b) * 100)
             out.append(row)
     return out
+
+
+# ------------------------------- monthly production run -------------------------------
+import datetime as _dt
+
+_SNAPSHOT = re.compile(r"DL_DATA_DT\s*=\s*(?:DATE\s*)?'(\d{4}-\d{2}-\d{2})'", re.I)
+LOOKBACK_DAYS = 15     # longest journey span is 14 days (recurring): attempts this far back can be part of a journey
+FOLLOW_DAYS = 8        # NSF recovery needs 7 days of follow-up after the last attempt of the month (+1 day margin)
+
+
+def previous_month(today: _dt.date) -> str:
+    """'YYYY-MM' of the last complete calendar month before `today`."""
+    first = today.replace(day=1)
+    return (first - _dt.timedelta(days=1)).strftime("%Y-%m")
+
+
+def month_bounds(month: str) -> tuple:
+    """('YYYY-MM-01', 'YYYY-MM-<last day>') for 'YYYY-MM'."""
+    if not re.fullmatch(r"\d{4}-\d{2}", month):
+        raise ValueError(f"month must be YYYY-MM, got {month!r}")
+    start = _dt.date.fromisoformat(month + "-01")
+    nxt = (start.replace(day=28) + _dt.timedelta(days=4)).replace(day=1)
+    return start.isoformat(), (nxt - _dt.timedelta(days=1)).isoformat()
+
+
+def earliest_run_date(month: str) -> str:
+    """First snapshot date that holds the whole month plus its follow-up days."""
+    return (_dt.date.fromisoformat(month_bounds(month)[1]) + _dt.timedelta(days=FOLLOW_DAYS)).isoformat()
+
+
+def monthly_config(template: dict, month: str, snapshot: str) -> dict:
+    """Config for one reporting month, from the frozen (certified) template.
+
+    - reports only `month` (SCOPE_START/END); loads LOOKBACK_DAYS before and FOLLOW_DAYS after it for linking and
+      NSF follow-up (the engine counts only rows whose report date is inside the month);
+    - points every `DL_DATA_DT = '...'` in SCOPE_FILTER_SQL (source and test-card table) at `snapshot`;
+    - clears EXPECTED_ROWS: the caller recounts with the new filter.
+    Refuses a snapshot too early to contain the month and its follow-up.
+    """
+    start, end = month_bounds(month)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", snapshot):
+        raise ValueError(f"snapshot must be YYYY-MM-DD, got {snapshot!r}")
+    if snapshot < earliest_run_date(month):
+        raise ValueError(f"snapshot {snapshot} is too early for {month}: it must be on or after "
+                         f"{earliest_run_date(month)} (month end + {FOLLOW_DAYS} days of follow-up)")
+    load_from = (_dt.date.fromisoformat(start) - _dt.timedelta(days=LOOKBACK_DAYS)).isoformat()
+    load_to = (_dt.date.fromisoformat(end) + _dt.timedelta(days=FOLLOW_DAYS)).isoformat()
+    c = out_of_time(template, load_from, load_to)          # replaces the single date range, clears EXPECTED_ROWS
+    c["SCOPE_START"], c["SCOPE_END"] = start, end           # report only the month
+    sql = c["SCOPE_FILTER_SQL"]
+    if not _SNAPSHOT.search(sql):
+        raise ValueError("SCOPE_FILTER_SQL has no DL_DATA_DT = '...' snapshot condition to update")
+    c["SCOPE_FILTER_SQL"] = _SNAPSHOT.sub(f"DL_DATA_DT = '{snapshot}'", sql)
+    return c
+
+
+def parse_months(spec: str, today: _dt.date) -> List[str]:
+    """Which months to run.
+
+    ''                      -> the previous complete month (the normal monthly schedule)
+    '2025-09'               -> that month
+    '2025-09,2025-11'       -> those months
+    '2025-09..2025-12'      -> every month in the range (backfill), oldest first
+    """
+    spec = (spec or "").strip()
+    if not spec:
+        return [previous_month(today)]
+    out: List[str] = []
+    for part in [p.strip() for p in spec.split(",") if p.strip()]:
+        if ".." in part:
+            a, b = [x.strip() for x in part.split("..", 1)]
+            month_bounds(a), month_bounds(b)
+            if a > b:
+                raise ValueError(f"range {part!r} runs backwards")
+            y, m = int(a[:4]), int(a[5:])
+            while f"{y:04d}-{m:02d}" <= b:
+                out.append(f"{y:04d}-{m:02d}")
+                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        else:
+            month_bounds(part)
+            out.append(part)
+    return sorted(set(out))
+
+
+_FROM_TABLE = re.compile(r"\bFROM\s+([A-Za-z0-9_`.]+)", re.I)
+
+
+def tables_in_filter(sql: str) -> List[str]:
+    """Tables referenced inside SCOPE_FILTER_SQL sub-queries (e.g. the test-card table)."""
+    return sorted(set(t.strip("`") for t in _FROM_TABLE.findall(sql)))
